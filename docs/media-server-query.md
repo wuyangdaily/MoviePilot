@@ -22,6 +22,8 @@
 同一查询的递归、分页和补查必须保留选项，缓存必须区分不同投影，避免精简结果污染默认结果。
 
 Emby/Jellyfin 的 `Fields` 是追加字段；关闭图片和用户数据必须分别使用服务端开关。
+最新入库使用绑定令牌确认用户；旧 Emby 不支持 `Users/Me` 时，用同一令牌查询用户列表并精确匹配绑定时认证的远端用户名。
+远端用户名缺失、无法唯一匹配或鉴权失败时不能回退到配置账号、同名 MoviePilot 账号或管理员。
 Plex 应区分属性与子节点，保留业务需要的 Media/Guid，且不能混淆旧 API 与 API 1.0+ 的 includeFields 语义。
 其他服务只使用有证据的参数，减少不必要的图片、统计与详情请求；不把本地丢弃响应字段描述成服务端裁剪。
 服务端没有已确认字段选择协议时，其默认返回的基础负载仍可能包含额外属性，该限制应逐服务记录。
@@ -79,6 +81,10 @@ Emby/Jellyfin 使用当前查询用户的 `UserData.Played` 和 `UnplayedItemCou
 `user_token` 与 `query` 一样是最新入库模块的显式兼容参数，旧 provider 没有声明时由调度器省略。
 观看状态随最新入库请求重新读取，不进入入库库存缓存；客户端应按实例、服务器和条目隔离并在刷新后替换。
 
+媒体库浏览 `/mediaserver/browse`、条目详情及季列表 `/mediaserver/seasons` 共用的卡片模型同样包含可空的
+`unplayed_count`。Emby 系读取该次查询用户在该条目上的真实未看集数；单季不借用整剧数字，
+也不从 `child_count`、播放进度或已入库标记推算。未提供或不支持该计数时保持未知，刷新时重新读取。
+
 | 服务 | 远端或附加请求控制 |
 | --- | --- |
 | Emby/Jellyfin | 按所需组追加 Fields，独立控制 EnableImages/EnableUserData；精简详情改为列表按 Ids 查询；递归保留投影；全量目录枚举每页最多请求 200 条 |
@@ -92,3 +98,9 @@ Emby/Jellyfin 的 `get_items` 在 `limit=None` 或 `-1` 时内部分页读完整
 显式指定 `limit` 仍只请求当前目录的一页，Folder 与 Jellyfin BoxSet 继续展开为成员。
 翻页使用服务端原始条目数量及可选的 `TotalRecordCount`，不能以过滤后剩余的电影、剧集或专辑数量判断结束。
 每页消费后释放原始列表，HTTP 响应在开始处理条目前关闭并释放；任意页失败仍中止同步，保留尚未枚举的旧缓存。
+
+## 手动已播放标记
+
+App 通过 `POST /api/v1/mediaserver/played` 修改当前绑定账号的条目状态，Emby/Jellyfin 使用绑定用户的 PlayedItems POST/DELETE，Plex 使用个人令牌的 scrobble/unscrobble。未绑定、鉴权失败或未确认写入时禁止更新本地展示；不能用进度上报模拟手动标记。成功后重新查询分集与父级未看计数，不把未知计数补零。
+
+已绑定用户的浏览、筛选、详情、季与分集查询，以及继续观看 `/mediaserver/playing` 和媒体库列表 `/mediaserver/library` 同样严格传递绑定令牌与绑定时从 `AuthenticateByName` 捕获的 `remote_user_id`（优先直接复用 `remote_user_id`，不再对不支持 `Users/Me` 的 Emby 发起额外探测；仅历史缺少 `remote_user_id` 的记录兼容回退 `Users/Me` 及 `Users` / `Users/Public` 精确用户名匹配）；绑定失效时拒绝查询，不能显示配置账号或管理员的数据；未绑定时回退为按 MoviePilot 用户名匹配，匹配不到再回退配置账号/管理员。Emby/Jellyfin 账号绑定允许无密码用户提交空密码；Plex 账号密码模式仍要求密码或使用个人 `X-Plex-Token`，并在既有 SDK 出口内为绑定令牌建立独立客户端，查询失败不使用管理员 SDK 对象且不覆盖共享媒体库缓存。
