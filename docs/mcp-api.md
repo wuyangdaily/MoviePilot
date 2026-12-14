@@ -31,6 +31,11 @@
 客户端必须在调起系统认证器前校验 challenge 的 MPN1 实例绑定，不能只检查 RP。
 协议、配置、迁移及签名部署条件见 [App 原生通行密钥](native-passkeys.md)。
 
+### 新增订阅的搜索周期（REST）
+
+调用 `POST /api/v1/subscribe/` 时，省略 `search_interval` 会继承识别后媒体类型的默认订阅规则。
+传入 1 至 8760 的整数可单独指定小时数，显式传入 `null` 则跟随系统周期。修改默认规则不影响已有订阅。
+
 ### 订阅活动日期筛选（REST）
 
 `GET /api/v1/subscribe/{id}/activity` 保留 `history`、`kind`、`days`、`before` 与 `limit`。
@@ -40,6 +45,12 @@
 服务端将边界归一化为 UTC 毫秒精度后再查询，响应分页对象增加
 `supports_date_filter: true`。该字段用于客户端判断后端能力，不新增 MCP operation；未提供边界时
 `days` 的旧行为不变。
+
+### 电视剧单集标识
+
+`media.detail`（`GET /api/v1/media/{media_id}`）返回的 `data.season_info[].episodes[].id`
+是单集在来源中的标识。IMDb 使用带 `tt` 前缀的字符串，TMDB 使用整数，缺失时为 `null`。
+季内集号请读取 `episode_number`。
 
 ### 已有的跨来源 TMDB 对应关系
 
@@ -163,6 +174,17 @@ Server 使用独立 SQL 表长期保存关系，不属于识别缓存清理范�
 沿用现有设置 operation，不新增 MCP 工具；开关不删除已有音乐订阅、历史和配置。
 关闭期间不读取原有音乐榜单缓存，重开后可继续使用缓存；推荐来源目录同时隐藏音乐来源。
 
+### 音乐搜索站点
+
+通过 `config.system.*` 读写 `MusicIndexerSites`（站点 ID 数组），可用站点由 `site.searchable`
+的 `media_type=music` 返回。音乐搜索未指定站点时使用此范围，未设置或空数组表示全部支持音乐的启用站点。
+单次传入非空 `sites` 仅覆盖本次搜索，仍按音乐能力筛选。影视和字幕继续使用 `IndexerSites`，
+常规订阅继续使用 `RssSites`。客户端可通过 `GET /api/v1/system/setting/public/MusicIndexerSites` 读取默认值。
+
+音乐订阅通过 `MusicRssSites`（站点 ID 数组）独立配置，空数组表示全部启用的音乐站点。
+单条订阅只能在该范围内选站，无交集时跳过主动搜索和 RSS 匹配。GET /api/v1/site/rss?media_type=music
+返回单条音乐订阅可选的站点，省略参数时仍返回常规订阅站点。
+
 ### 音乐资源人工候选
 
 `GET /api/v1/search/media/{media_id}` 及对应 `/stream` 接口在显式设置
@@ -194,6 +216,11 @@ Emby 系使用实际查询用户在当前剧集或季上的 `UserData.UnplayedIt
 已启用媒体服务器的搜索接口，返回支持的电视剧与音乐单曲；未指定 `type` 时默认搜索两类。
 每条结果包含服务器配置名 `server`、可播放条目标识 `item_id` 和签名海报地址 `image`，供 App
 在播放前精确读取同一服务器的电视剧季集或单曲清单。
+
+文件管理通过 `POST /api/v1/storage/list` 提交目录 `FileItem`。服务端仅匹配当前目录的直接子项，
+按名称或修改时间排序后再按 `page`、`count` 分页，`X-Total-Count` 返回匹配总数。省略两个分页参数时返回完整列表。
+`keyword` 为完整名称的通配符模式，如 `*片名*`、`S01E??.mkv`，字面量 `[` 写为 `[[]`。
+默认忽略大小写，管理端可传 `case_sensitive=true`。Agent 的 `storage.list` 保持原有目录权限与参数。
 
 `POST /api/v1/mediaserver/stream-ticket` 仅供已登录的管理用户使用，接收文件管理器选中的
 `FileItem` 和 `media_type=video|audio`。接口再次核验用户的存储目录范围，只接受本地支持的视频、音频或 `.strm` 文件，并返回绑定当前用户、
@@ -302,7 +329,11 @@ Agent/MCP 网关要求更新对象非空，且拒绝把 `***` 等宿主脱敏占
 ### WebAgent 会话状态
 
 `POST /api/v1/message/agent/callback` 在返回前保存首次选择。`already_selected=true` 表示
-该选择已领取执行，客户端仅恢复原反馈；已选但尚未执行时返回 `false`，可重试原选项。
+该选择已领取执行，客户端仅恢复原反馈。已选但尚未领取时返回 `false`，可重试原选项。
+版本 2 重放相同回调轮次时固定返回 `already_selected=true`，只恢复首次反馈。
+用户主动核对领取状态时，使用新的回调轮次提交原选项，复用首次选择消息与时间戳。
+传统按钮仅转换为后续消息。未协商版本时保留 `traditional=true` 与 `already_selected=false`，
+版本 2 的传统按钮省略领取标志和历史回执。转换成功不能证明命令已执行。
 后端按用户、会话和选择 ID 领取一次执行；入队前明确拒绝可重试，执行结果未知时不重放。
 `echo_user=false` 仅隐藏用户回显，选择结果仍保存；完整快照替换保留隐藏选择收据，
 即使旧快照不含卡片，也不能让后续快照把已选卡片改回 `pending`。普通消息仍按完整快照替换。
@@ -312,6 +343,35 @@ Agent/MCP 网关要求更新对象非空，且拒绝把 `***` 等宿主脱敏占
 会话 `is_processing` 只表示实际执行或排队，空闲等待下一条消息的 worker 不计入。
 工具事件沿用 `tool_id` 与 `assistant_message_id`，跨 steering 后仍更新原助手段。
 全流结束收口所有助手段；缺少终态的结构化工具标为 `error`，旧文本提示保留完成兼容。
+
+### WebAgent 版本历史
+
+登录后通过 `GET /api/v1/message/agent/history-capabilities` 查询能力。返回信封的 `data` 为
+`{"history_versions":[2]}` 时，客户端可以显式发送 `X-MoviePilot-Agent-History: 2` 并核对响应同名确认头。
+旧服务返回空列表或没有能力入口时，新请求沿用 v1。已协商的轮次如果缺少确认头或历史元数据，应保留待确认内容并提示重新读取。
+未携带版本头的请求继续使用 v1。未启用该能力的服务收到显式 v2 请求时返回 `501`。
+以下路径相对 `/api/v1`，仅用于 REST，不增加 MCP operation。
+
+| 路由 | 版本 2 行为 |
+| --- | --- |
+| `POST /message/agent/sessions/prepare` | 正文只有 `session_id`。新会话首发前准备实例，保存首次别名，不执行对话。 |
+| `GET /message/agent/sessions/{session_id}` | 用规范 ID 打开已有会话。首次读取开启版本保护，保留原活动时间和标题，缺失时不创建。重复查询参数 `client_turn_id` 最多 100 个不同的规范 UUID。 |
+| `POST /message/agent/stream` | 普通输入、运行中补充、选择续流和传统命令均携带 `session_id`、独立的 `client_turn_id` 和 `expected_display_epoch`。重复的已准入轮次只回放回执。同一轮次的执行参数或实例冲突返回 `409`。 |
+| `POST /message/agent/callback` | 携带同样的身份字段和原按钮数据。现代选择返回 `selection_message_id` 和反馈回执，后续流使用另一轮次。传统按钮只转换命令，不生成执行回执。 |
+| `PUT /message/agent/sessions/{session_id}/display` | 显式编辑必须提供 `expected_display_epoch`、规范十进制字符串 `expected_display_revision` 和完整 `messages`。过期条件返回 `409`，不自动重试。 |
+
+`history_meta` 包含 `version:2`、`display_epoch`、字符串 `display_revision` 和按查询顺序返回的
+`turn_receipts`。缺失回执为 `unknown`，`accepted` 仅表示已准入。仅在同一实例的历史快照中看到
+`committed` 且展示版本达到 `commit_revision` 后，才能按 `message_ids` 合并并移除本地待确认内容。
+`done`、排队、断流或 `is_processing=false` 均不能证明已保存，也不授权重新执行。恢复只读历史，不自动重发或覆盖整段展示。
+需要继续选择操作时，先按原续流轮次核对，现代选择还须显式复查执行领取状态。已领取时只读历史。
+
+版本 2 按当前主体和会话实例校验归属，用户名或管理员查看权限不授予其他主体的轮次操作权。
+显式协商的成功、认证失败和校验错误响应均保留确认头、`Vary` 和 `Cache-Control: no-store`。
+CORS 暴露 History 与既有 Control 头。未知或重复协商头、未经协商的新增历史字段返回 `400`。
+严格展示请求拒绝重复消息 ID、未知字段和非有限数值。标题省略或 `null` 保留原值，显式空白按本次展示重新生成。
+消息列表为空表示明确清空。受保护会话的无版本 PUT 返回 `428`，普通写竞争返回 `409`。
+尚未保护的 v1 会话沿用既有合同，v1 响应不包含新元数据。
 
 ### 资源搜索诊断
 
@@ -1065,6 +1125,7 @@ Agent 仅在回答 MoviePilot 使用、配置、开发、故障或 PT 站点规�
 - 更新订阅的作品、季号、剧集组或音乐实体后，旧目标的下载与洗版进度在同一事务清除，缺失集数按新总集数重新开始；显式清空剧集组也属于目标切换。目标身份已存在时取消该次修改，原有两条订阅及进度保持不变。
 - Servarr 重复添加已监控的剧集返回真实既有订阅 ID。搜索任务取消后若执行者丢失，租约到期会结算取消并释放活动占位，再次搜索可重新入队。
 - 工作流恢复会重试失败节点及因失败跳过的节点，成功节点继续复用结果；文本 `content` 会随其他上下文完整恢复。编辑暂停工作流不会重新注册定时器，Cron 使用宿主调度时区；并行分支保存去重缓存时合并各自记录。
+- 更新工作流前先用 `workflow.get` 读取最新 `definition_revision`，并在 `workflow.update` 请求体传入 `expected_definition_revision`。版本过期返回 409；重新读取并核对草稿后再提交，不要自动盲重试。更新只替换请求中提交的定义字段，服务端保留运行状态和上下文。
 - 自定义过滤规则的新增、修改或删除遇到并发快照冲突时返回业务失败。先重新读取规则集合，再重新确认修改，不用旧集合覆盖已成功提交的配置。
 - `search.torrents` 可能执行多轮站点搜索，工具等待上限为 300 秒；客户端应为此设置足够的超时。分页只限制返回结果，不会缩短搜索过程。
 

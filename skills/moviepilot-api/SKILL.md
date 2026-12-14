@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 84
+version: 87
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -245,6 +245,11 @@ Never fall back to a retired tool name or `moviepilot tool` MCP command. If an
 operation is not listed in this skill, do not simulate it through arbitrary HTTP;
 use a more specific skill or explain that the structured operation is unavailable.
 
+For `storage.list`, use `keyword` with a whole-name glob such as `*title*` or
+`S01E??.mkv`. Matching is case-insensitive within the current directory and
+precedes pagination. The file manager's `case_sensitive` option is unavailable
+on the Agent route.
+
 For SMB organization, keep the source `FileItem.storage` and share-relative
 `path` together. Downloader task paths mapped to SMB retain the `smb:` prefix;
 never interpret them as local filesystem paths. Same-storage SMB copy, move,
@@ -308,6 +313,10 @@ are separate operation contracts, not interchangeable parameter templates.
 `media.detail` requires both the source-native ID and its source/type. Recent
 subscription executions use `limit`, not `page` or `count`. `site.rss` lists
 RSS-enabled sites; it does not accept a `site_id` filter.
+
+For TV series, `media.detail` returns IMDb episode IDs as `tt` strings and TMDB
+episode IDs as integers in `data.season_info[].episodes[].id`. A missing ID is
+`null`. Use `episode_number` for the episode's position within its season.
 
 `media.detail` and `transfer.file` accept `movie`, `tv`, or `music` in
 `type_name`; `subscription.add` accepts the same values in `type`. The
@@ -466,6 +475,12 @@ Select the operation for the task first, then send only fields declared by that 
 | `download.tasks.active` | none | optional `page`, `count`, `name` |
 | `site.list` | none | optional `page`, `count`, `name`, `status=all\|active\|inactive` |
 
+For music searches, use `site.searchable` with `media_type=music` to find eligible sites.
+Use `config.system.*` with `MusicIndexerSites` for the default site ID list. An empty
+list selects all eligible sites. Nonempty search `sites` override the default for
+one request. Music subscriptions use `MusicRssSites` independently. Empty selects all eligible music
+sites. Individual subscriptions can narrow that set. Keep `IndexerSites` and `RssSites` independent.
+
 `site.category` returns category entries without search settings. Category `id`
 values may be integers or text; numeric strings retain the integer response.
 Join selected IDs with commas for `site.resource`'s `query.cat`, preserving text IDs.
@@ -519,11 +534,11 @@ token exchange downloads retain their existing credential rules.
 - For `agent_task` updates, `enabled=null` preserves the current enabled state. Renaming a paused task does not resume its schedule.
 - `agent_task` pins both the execution account and channel authorization at creation. Channel members need the schedule capability, not a web-login account. Background APIs, tools, and subagents recheck that same identity and live authority. Recreate unconfirmed legacy channel tasks in the original conversation; never substitute a same-name account or fall back to the superuser.
 - Traditional message sessions are scoped by channel, configured source, and user ID. A stop, clear, status query, or confirmation targets the current source's session.
-- Background WebAgent completion appends the current turn to display history. Frontend complete snapshots keep their existing replacement contract.
-- Complete snapshot replacement retains hidden choice receipts so delayed snapshots cannot restore a selected card to pending; ordinary messages retain replacement behavior.
-- WebAgent choice callbacks save the first selection before replying. `already_selected=true` means
-  execution was claimed; restore its feedback without sending another message. Unclaimed selections
-  can retry the same value. Idle waiting workers do not count toward `is_processing`.
+- Background WebAgent completion appends the current turn to display history. Unprotected v1 complete snapshots keep their existing replacement contract; protected histories reject a versionless replacement with HTTP 428, and ordinary write conflicts return 409.
+- V1 complete snapshot replacement retains hidden choice receipts so delayed snapshots cannot restore a selected card to pending; ordinary messages retain replacement behavior.
+- Query `GET /api/v1/message/agent/history-capabilities` first. When the response advertises `history_versions: [2]`, use `X-MoviePilot-Agent-History: 2` and check the response header. Prepare new sessions before sending. Read existing sessions by canonical ID. Bind each input to its own `client_turn_id` and the current `expected_display_epoch`. Keep pending input until the same epoch's snapshot contains its committed receipt at or beyond the commit revision. Never retry execution automatically or overwrite the display during recovery. These REST routes add no gateway operations. See [the history contract](../../docs/mcp-api.md#webagent-%E7%89%88%E6%9C%AC%E5%8E%86%E5%8F%B2).
+- Traditional WebAgent buttons only translate the callback into a follow-up message. The unversioned response includes `traditional=true` and `already_selected=false`. The v2 translation omits the claim flag and history receipt. Neither proves command execution.
+- WebAgent choice callbacks save the first selection before replying. Replaying the same v2 callback turn always returns `already_selected=true` for feedback only. When a user explicitly checks execution, submit the original option with a fresh callback turn. A claimed selection returns `true` and must not launch another message. An unclaimed selection can retry the original value. Idle waiting workers do not count toward `is_processing`.
 - WebAgent temporary attachments are scoped to their creating account. Download, voice transcription, and attachment events accept only references registered to the current account; cross-account access is treated as missing.
 - File creation with `overwrite=false` rejects a concurrent creator. Versioned edits reject a peer's intervening write; reread the file and use its current SHA before retrying.
 - Market skill installation preserves an explicitly selected GitHub branch. If that branch is unavailable, treat installation as failed instead of silently switching branches.
@@ -535,6 +550,7 @@ token exchange downloads retain their existing credential rules.
 - Changing the work, season, episode group, or music entity resets the previous target's download and upgrade progress. Missing episodes restart from the new total; clearing the episode group also changes the target.
 - Servarr duplicate series additions return the real existing subscription ID. If a cancelled search loses its executor, lease expiry settles the cancellation and permits a new search.
 - Workflow recovery retries failed nodes and nodes skipped because of failed dependencies while retaining successful node results. Editing a paused workflow keeps its timer disabled; Cron uses the host scheduler timezone.
+- Workflow updates require `expected_definition_revision` from the latest `workflow.get`. A stale version returns `409`; reread and reconcile the draft before retrying. Updates only replace submitted definition fields and preserve omitted definition and runtime state.
 
 ## Collection Counts And Pagination
 

@@ -341,8 +341,18 @@ SYSTEMCONFIG_CONTRACTS: dict[SystemConfigKey, _SystemConfigContract] = {
         Optional[list[int]],
         operations=_LIST_SCALAR_OPERATIONS,
     ),
+    SystemConfigKey.MusicIndexerSites: _contract(
+        "music_search_sites",
+        Optional[list[int]],
+        operations=_LIST_SCALAR_OPERATIONS,
+    ),
     SystemConfigKey.RssSites: _contract(
         "subscribe_sites",
+        Optional[list[int]],
+        operations=_LIST_SCALAR_OPERATIONS,
+    ),
+    SystemConfigKey.MusicRssSites: _contract(
+        "music_subscribe_sites",
         Optional[list[int]],
         operations=_LIST_SCALAR_OPERATIONS,
     ),
