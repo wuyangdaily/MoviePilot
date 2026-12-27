@@ -256,9 +256,15 @@ Emby/Jellyfin 选择另一版本时，应先用该版本的媒体源 ID（即它
 使用普通 Bearer 登录请求该清单会签发短期资源 Cookie。App 将该 Cookie 限定到当前实例的
 媒体流路径后交给播放器，不把访问令牌放入网页桥或播放 URL。
 
-`GET /api/v1/mediaserver/stream?itemid=...` 需要资源 Cookie，支持单段 HTTP `Range`
-请求供播放器拖动进度；无效或多段范围返回 `416`。来自媒体详情、媒体库搜索和音乐匹配的
+原生播放器可用普通登录 JWT 作为 Bearer 请求 `GET` 或 `HEAD /api/v1/mediaserver/stream?itemid=...`。
+没有 Authorization 头时沿用资源 Cookie。显式身份无效时不会回退到浏览器中其他成员的 Cookie。
+该接口不接受固定 API 凭据或渠道令牌。此变化仅适用于媒体流，其他资源接口沿用原有认证规则。
+支持单段 HTTP `Range` 请求供播放器拖动进度。无效或多段范围返回 `416`。来自媒体详情、媒体库搜索和音乐匹配的
 媒体服务器条目优先通过对应服务器的原始文件流播放，无需 MoviePilot 挂载该服务器的媒体目录。
+飞牛影视在申请清单时选定可播放的原始文件并登记会话。必须使用返回的完整 `content_url`，
+保留 `play_session_id`，避免拖动时重复选版。上游登录信息保留在服务端，换源或会话失效后重新取清单。
+飞牛混合库支持 `item_type=Movie,Series,MusicAlbum` 等组合条件，返回飞牛已识别的匹配卡片。
+翻页请使用 `next_start_index`，它按过滤前的原始条目计算。
 Emby/Jellyfin 使用静态媒体流，Plex 使用原始文件部分，Navidrome 使用已签名音频流；
 未实现文件流的适配器回退本地文件。上游明确返回 `404`、`405`、`501`、网页/JSON，或不支持
 Range 时，也在发送响应前尝试本地回退；鉴权、服务器错误和 `416` 不触发该回退。
@@ -266,7 +272,7 @@ Range 时，也在发送响应前尝试本地回退；鉴权、服务器错误�
 容器部署时这些文件需要映射对应目录。文件票据不会匹配或改用媒体服务器中的同名条目。
 STRM 接受一行本地文件路径或 HTTP(S) 地址，不支持播放列表、嵌套 STRM、需要额外请求头的地址或 DRM。
 HTTP(S) 重定向逐跳校验；私有网络目标必须属于已配置的媒体服务器或存储主机。
-若上游不支持 Range 且无法本地回退，接口以 `501` 拒绝无法可靠跳转的请求；当前接口不转码。
+若上游不支持 Range 且无法本地回退，接口以 `501` 拒绝无法可靠跳转的请求；外部媒体服务器的原画代理不做转码。
 媒体服务器鉴权参数只保留在后端代理请求中，不进入 App 清单或网页桥。外挂字幕与 LRC 歌词仍只在
 MoviePilot 可读取同目录文件时返回，缺少本地挂载不影响媒体服务器原始流播放。
 `stream-info` 同时返回 `chapters: [{start_ms, title, image_url}]`：时间以毫秒计，严格递增，点击可直接跳转；无章节时为 `[]`。Emby/Jellyfin 系与 Plex 沿用条目详情请求获取章节，不额外探测视频文件。章节按当前 `media_source_id` 选择；非默认剪辑版本缺少独立章节时不复用默认版本时间。当前 `image_url` 为 `null`，不返回含服务器凭据的上游图片地址。
@@ -389,6 +395,19 @@ CORS 暴露 History 与既有 Control 头。未知或重复协商头、未经协
 `POST /api/v1/message/agent/upload` 返回的临时附件引用保存在当前实例的临时目录，后端进程重启后仍可读取。
 `GET /api/v1/message/agent/file/{file_id}` 只允许附件所有者下载。登记有效期为六小时，实例保留最近的 256 条登记。
 附件文件已清理、登记过期或请求人无权读取时，下载返回 `404`，消息文本仍可从会话读取。
+
+### 已保存规则组的逐档测试
+
+`filter.test` 对应 `GET /api/v1/system/ruletest`。将 `title`、`rulegroup_name`、可选的
+`subtitle` 和 `trace=true` 放入 `query`。服务端识别媒体后，使用宿主过滤器的 Python
+匹配路径逐档检查，返回 `data.levels`。每项包含从 1 开始的 `priority`、原始档位表达式
+`expression`、`status`、`reason` 和按求值顺序去重的 `rule_ids`。首次命中的档位标为
+`matched`，之前未命中的档位标为 `failed`，后续档位标为 `skipped`。媒体类型或分类
+不适用时跳过整组。短路分支不会执行。测试资源仅含标题和副标题，其余种子字段使用默认值。
+
+逐档测试完成时 `success=true`，全部未命中或全部跳过均返回 `matched=false` 和
+`priority=null`。未找到组、媒体识别或过滤执行失败时返回 `success=false`。省略
+`trace` 时沿用原过滤调用及其失败语义，响应省略 `levels`。
 
 ### 资源搜索诊断
 
@@ -1250,6 +1269,8 @@ Agent 仅在回答 MoviePilot 使用、配置、开发、故障或 PT 站点规�
 - 工作流恢复会重试失败节点及因失败跳过的节点，成功节点继续复用结果；文本 `content` 会随其他上下文完整恢复。编辑暂停工作流不会重新注册定时器，Cron 使用宿主调度时区；并行分支保存去重缓存时合并各自记录。
 - 更新工作流前先用 `workflow.get` 读取最新 `definition_revision`，并在 `workflow.update` 请求体传入 `expected_definition_revision`。版本过期返回 409；重新读取并核对草稿后再提交，不要自动盲重试。更新只替换请求中提交的定义字段，服务端保留运行状态和上下文。
 - 自定义过滤规则的新增、修改或删除遇到并发快照冲突时返回业务失败。先重新读取规则集合，再重新确认修改，不用旧集合覆盖已成功提交的配置。
+- 修改多条自定义规则或规则组时使用管理员专用 `filter.draft` 工作流。读取完整草稿和 `revision`，本地编辑后可调用 `filter.draft.check`。可选的 `check_groups` 按所选组名顺序模拟叠加，适用媒体范围内的组合提示见 `warnings`，允许保存。`complete=false` 或未知诊断表示部分条件无法判断。调用 `filter.draft.save` 时保留 `revision`，并且只提交完整的 `custom_rules` 或 `rule_groups` 集合之一。新增的确定冲突会拒绝本次一侧保存，另一侧的未保存草稿不会参与写入校验；已有冲突会标为 `legacy` 并允许无关变更。失败时检查响应 `data.code` 与 `data.diagnostics`，并发版本错误需先重读。
+- 检查与保存的 `warnings` 中，`rule_pattern_shadowed` 表示自定义正则被前档覆盖，`rule_logic_shadowed` 表示本档的所有逻辑分支都已被一个或多个前档覆盖。互斥组语义、未知诊断、优先级示例及分析预算详见[过滤规则说明](filter-rules.md)。
 - `search.torrents` 可能执行多轮站点搜索，工具等待上限为 300 秒；客户端应为此设置足够的超时。分页只限制返回结果，不会缩短搜索过程。
 
 ## 6. 处理结果、分页与失败恢复
@@ -1353,3 +1374,7 @@ REST 调用示例：
 
 
 渠道 SDK v1 及公开兼容接口的边界见[接入与兼容台账](channel-refactor/sdk-boundaries.md)。现有消息 HTTP 路径、API_TOKEN/登录认证及返回结构保留；来源明确时固定宿主 parser，省略来源只接受唯一规范结果，公开参数不能设置 SDK 信任标记或私有证明。成功响应代表任务提交，不代表成员已批准或业务操作已获授权。旧通知配置写入仍通过当前资源服务执行身份、revision 与权限保护。
+
+### 自有目录媒体库
+
+可选的 [本地媒体库](local-media-library.md) 复用现有 REST 媒体库浏览、详情、选版、播放、字幕、预览及进度接口。仅在当前账号获授权时，`/api/v1/mediaserver/clients` 列出 `type=local`、`name=MoviePilot Local`。沿用返回的条目和版本标识，清单内所有资源和分片均须独立携带同源授权。媒体源标识对客户端不透明，不从文件名拼接。无需第三方服务器账号。此入口不提供媒体文件写入或删除，也不增加 MCP 工具。
