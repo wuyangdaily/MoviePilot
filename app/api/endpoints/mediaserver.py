@@ -35,14 +35,28 @@ from app.adapters.mediastream import (
     _create_storage_file_stream_ticket as _create_media_storage_file_stream_ticket,
 )
 from app.adapters.web.security.access import verify_media_stream_token, verify_resource_token, verify_token
-from app.api.dependencies.auth import require_operation_token, require_web_operation
+from app.api.dependencies.auth import (
+    get_current_active_superuser_async,
+    get_user_service,
+    require_operation_token,
+    require_web_operation,
+)
 from app.api.dependencies.history import (
     get_mediaserver_favorite_service,
     get_mediaserver_query_service,
     get_optional_mediaserver_favorite_service,
 )
 from app.api.dependencies.locallibrary import SERVER as LOCAL_SERVER
-from app.api.dependencies.locallibrary import LocalLibrary, available, local_response
+from app.api.dependencies.locallibrary import (
+    LibraryChange,
+    LibrarySettings,
+    LocalStream,
+    account_library,
+    available,
+    local_response,
+    manage_libraries,
+    member_candidates,
+)
 from app.api.endpoints.storage import _ensure_manage_storage_item
 from app.api.principal import ApiPrincipal
 from app.api.response import (
@@ -51,13 +65,17 @@ from app.api.response import (
     CompatiblePageParam,
     ResponseAPIRouter,
 )
-from app.application.configuration import get_configured_system_config
+from app.application.configuration import get_chain_runtime_config_snapshot, get_configured_system_config
 from app.application.danmaku import is_danmaku_enabled
+from app.application.image import WallpaperHelper
 from app.application.mediaserver import (
     MEDIA_SERVER_EXISTENCE_QUERY,
     MediaServerBrowseIndexUnavailable,
+    MediaServerQueryError,
     MediaServerQueryService,
     get_mediaserver_configs,
+    media_library_scope,
+    member_library_restricted,
 )
 from app.application.mediaserverfavorite import (
     MediaServerFavoriteError,
@@ -76,7 +94,9 @@ from app.application.playback import (
     resolve_server_sync_mode,
     save_user_mediaserver_credential,
 )
+from app.application.security.user import UserService
 from app.application.storage import StorageHelper, StorageModuleCallPolicy, StorageSnapshot, storage_module_invocation
+from app.application.subscription.cards import match_library_candidate
 from app.chain.download import DownloadChain
 from app.chain.mediaserver import MediaServerChain
 from app.chain.storage import StorageChain
@@ -89,7 +109,7 @@ from app.runtime.log import logger
 from app.schemas.common import ServiceClientInfo as _SchemaServiceClientInfo
 from app.schemas.context import MediaInfo as _SchemaMediaInfo
 from app.schemas.file import FileItem as _SchemaFileItem
-from app.schemas.media import build_media_key, resolve_media_identity
+from app.schemas.media import MediaStatusQuery, build_media_key, resolve_media_identity
 from app.schemas.mediaserver import MediaServerAccountBinding as _SchemaMediaServerAccountBinding
 from app.schemas.mediaserver import MediaServerAccountBindRequest as _SchemaMediaServerAccountBindRequest
 from app.schemas.mediaserver import MediaServerBrowseIndex as _SchemaMediaServerBrowseIndex
@@ -687,8 +707,7 @@ def search_library(
     if library_id:
         search_kwargs["library_id"] = library_id
     if server == LOCAL_SERVER or (not server and available(_)):
-        local_types = ",".join(kind for name, kind in (("电影", "Movie"), ("电视剧", "Series")) if name in selected_types)
-        local = LocalLibrary(_).home(limit, keyword=keyword, library_id=library_id, item_type=local_types) if local_types else []
+        local = account_library(_).search_library(keyword, selected_types, limit, **search_kwargs)
         if server == LOCAL_SERVER or len(local) >= limit:
             return _SchemaResponse(success=True, data=local)
     else:
@@ -869,7 +888,7 @@ def stream_info(
     :return: 可供原生播放器读取的媒体流清单
     """
     if server == LOCAL_SERVER:
-        return _SchemaResponse(success=True, data=LocalLibrary(userinfo, itemid).manifest(request, itemid, media_source_id))
+        return _SchemaResponse(success=True, data=LocalStream(account_library(userinfo, itemid)).manifest(request, itemid, media_source_id))
     server_name, item, path = _resolve_stream_item(itemid, userinfo.sub, server=server)
     is_audio = _is_audio_item(item, path)
     detail: Optional[_SchemaMediaServerItemDetail] = None
@@ -985,8 +1004,12 @@ def music_stream_info(
     """
     if not music_enabled():
         raise HTTPException(status_code=403, detail="音乐功能已关闭")
-    server, item, path = _find_music_stream_item(music)
+    with media_library_scope(member=userinfo):
+        server, item, path = _find_music_stream_item(music)
     itemid = str(item.item_id or item.id or "")
+    if server == LOCAL_SERVER:
+        local = account_library(userinfo, itemid)
+        return _SchemaResponse(success=True, data=LocalStream(local).manifest(request, itemid, None))
     detail: Optional[_SchemaMediaServerItemDetail] = None
     if item.path and item.path.strip().casefold().endswith(".strm"):
         raw_detail = MediaServerChain().item_detail(
@@ -1195,7 +1218,7 @@ def stream_chapter_image(
     :raises HTTPException: 章节缩略图不存在时返回 404
     """
     if server == LOCAL_SERVER:
-        return LocalLibrary(userinfo, itemid, history=False).preview(request, itemid, index)
+        return LocalStream(account_library(userinfo, itemid, history=False)).preview(request, itemid, index)
     server_name, item, video_path = _resolve_stream_item(itemid, userinfo.sub, server=server)
     upstream = (
         MediaServerChain().get_chapter_image_url(
@@ -1241,7 +1264,7 @@ def stream_item_subtitle(
     :raises HTTPException: 字幕不存在或不属于当前影片时返回 404
     """
     if server == LOCAL_SERVER:
-        return LocalLibrary(userinfo, itemid, history=False).subtitle(request, itemid, subtitle_id)
+        return LocalStream(account_library(userinfo, itemid, history=False)).subtitle(request, itemid, subtitle_id)
     server_name, item, video_path = _resolve_stream_item(itemid, userinfo.sub, server=server)
     if subtitle_id.startswith("ms:") and server_name:
         upstream = MediaServerChain().get_subtitle_url(
@@ -1270,6 +1293,7 @@ def stream_item_lyrics(
     request: Request,
     userinfo: _SchemaTokenPayload = Depends(verify_token),
     server: Optional[str] = None,
+    media_source_id: Optional[str] = None,
 ) -> StreamingResponse:
     """
     只读取当前音频同目录且基础文件名一致的 LRC 歌词。
@@ -1278,11 +1302,17 @@ def stream_item_lyrics(
     :param request: 当前请求，包含可选 Range 头
     :param server: 可选媒体服务器配置名，精确绑定搜索结果来源
     :param userinfo: 已验证的访问令牌
+    :param media_source_id: 本地库成员当前选择的歌曲版本
     :return: UTF-8 文本歌词的流式响应
     :raises HTTPException: 歌词不存在或条目不是音频时返回 404
     """
-    _, item, audio_path = _resolve_stream_item(itemid, userinfo.sub, server=server)
-    if not audio_path or not _is_audio_item(item, audio_path):
+    if server == LOCAL_SERVER:
+        audio_path, _ = account_library(userinfo, itemid, history=False).select(itemid, media_source_id)
+        is_audio = music_enabled() and _is_audio_path(audio_path)
+    else:
+        _, item, audio_path = _resolve_stream_item(itemid, userinfo.sub, server=server)
+        is_audio = _is_audio_item(item, audio_path)
+    if not audio_path or not is_audio:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到音乐歌词")
     lyrics_path = _find_lyrics_path(audio_path)
     if not lyrics_path:
@@ -1308,6 +1338,10 @@ def episode_ids(
     :param _: 已验证的访问令牌
     :return: 季号到集号及其可播放条目标识的映射
     """
+    if server == LOCAL_SERVER or (not server and available(_)):
+        view = account_library(_, history=False)
+        if server == LOCAL_SERVER or view.aliases.get(itemid, itemid) in view.items:
+            return _SchemaResponse(success=True, data=view.episodes_map(itemid))
     find_options = {"server": server} if server else {}
     result = MediaServerChain().find_item(
         itemid, **find_options, query=MediaServerQueryOptions(fields=frozenset())
@@ -1327,13 +1361,13 @@ def episode_ids(
             continue
         episode_ids = chain.get_season_episode_ids(server=server, item_id=item_id, season=season)
         existing_numbers = {int(number) for number in season_info.episodes or []}
-        available = {
+        playable = {
             int(episode): str(episode_id)
             for episode, episode_id in episode_ids.items()
             if episode_id and (not existing_numbers or int(episode) in existing_numbers)
         }
-        if available:
-            result_map[season] = available
+        if playable:
+            result_map[season] = playable
     return _SchemaResponse(success=True, data=result_map)
 
 
@@ -1362,6 +1396,11 @@ def episode_metadata(
     :return: 该季的可选展示信息；缺少明确 TMDB 身份时为空，不改变可播放集映射
     :raises HTTPException: 系列条目不存在时返回 404
     """
+    if server == LOCAL_SERVER:
+        local_item = account_library(_, itemid, history=False).require(itemid)
+        if not local_item.tmdb_id or not str(local_item.tmdb_id).isdigit():
+            return _SchemaResponse(success=True, data=[])
+        return _SchemaResponse(success=True, data=TmdbChain().tmdb_episodes(tmdbid=int(local_item.tmdb_id), season=season))
     find_options = {"server": server} if server else {}
     result = MediaServerChain().find_item(
         itemid, **find_options,
@@ -1397,6 +1436,8 @@ def season_episode_ids(
     :param _: 已验证的访问令牌
     :return: 集数到已入库单集条目标识的映射
     """
+    if server == LOCAL_SERVER:
+        return _SchemaResponse(success=True, data=account_library(_, history=False).episodes_map(itemid).get(season, {}))
     find_options = {"server": server} if server else {}
     result = MediaServerChain().find_item(
         itemid, **find_options, query=MediaServerQueryOptions(fields=frozenset())
@@ -1435,20 +1476,36 @@ def _require_mediaserver_result(result: Optional[List[Any]]) -> List[Any]:
     response_model=_SchemaResponse[_SchemaMediaServerPlayData],
 )
 def play_item(
-    itemid: str, _: _SchemaTokenPayload = Depends(verify_token)
+    itemid: str, _: _SchemaTokenPayload = Depends(verify_token), server: Optional[str] = None,
 ) -> _SchemaResponse[dict[str, Any]]:
     """
-    获取媒体服务器播放页面地址
+    在已授权的媒体库中解析规范条目编号及播放地址，兼容未携带来源的旧链接。
+
+    :param itemid: 当前条目或合并前的兼容编号
+    :param _: 已验证成员身份
+    :param server: 已入库状态返回的媒体服务名称，指定时不跨服务回退
+    :return: 播放页面或未找到的业务响应
     """
     if not itemid:
         return _SchemaResponse(success=False, message="参数错误")
+    if server == LOCAL_SERVER or (not server and available(_)):
+        view = account_library(_, itemid, history=False)
+        item_id = view.aliases.get(itemid, itemid)
+        if local_item := view.items.get(item_id):
+            page = "play" if local_item.can_play else "local"
+            return _SchemaResponse(success=True, data={
+                "url": f"/media-library/{page}?item={item_id}", "item_id": item_id,
+                "server_type": "local", "server_id": LOCAL_SERVER,
+            })
+        if server == LOCAL_SERVER:
+            return _SchemaResponse(success=False, message="未找到播放地址")
     configs = get_mediaserver_configs()
     if not configs:
         return _SchemaResponse(success=False, message="未配置媒体服务器")
     media_chain = MediaServerChain()
     for config in configs:
         name = config.name
-        if not name:
+        if not name or (server and name != server):
             continue
         item = media_chain.iteminfo(
             server=name,
@@ -1507,6 +1564,13 @@ async def exists_local(
         media_id=media_id,
         season=season,
     )
+    if not found and getattr(_, "sub", None):
+        kind = MediaType.from_agent(mtype or "") or next((t for t in MediaType if t.value == mtype), None)
+        target = MediaStatusQuery(title=meta.name if meta else None, year=year, mtype=kind,
+                                  media_source=media_source, media_id=media_id, season=season)
+        rows = await member_candidates(_, {media_id} if media_id else set(), {target.title} if target.title else set())
+        if local := match_library_candidate(target, rows):
+            ret_info = {"id": local.item_id, "server": local.server}
     if found and found.item_id:
         ret_info = {"id": found.item_id}
         # 条目标识只在所属服务器内唯一；旧缓存缺少服务器名称时省略该键，不输出空值
@@ -1527,9 +1591,16 @@ def exists(media_in: _SchemaMediaInfo, _: _SchemaTokenPayload = Depends(verify_t
     # 转化为媒体信息对象
     mediainfo = MediaInfo()
     mediainfo.from_dict(media_in.model_dump())
-    existsinfo = MediaServerChain().media_exists(
-        mediainfo=mediainfo, query=MEDIA_SERVER_EXISTENCE_QUERY
-    )
+    with media_library_scope(member=_):
+        if available(_) or member_library_restricted():
+            try:
+                existsinfo = DownloadChain().existing_media(mediainfo)
+            except MediaServerQueryError as exc:
+                raise HTTPException(503, "媒体库查询未完成，请稍后重试") from exc
+        else:
+            existsinfo = MediaServerChain().media_exists(
+                mediainfo=mediainfo, query=MEDIA_SERVER_EXISTENCE_QUERY
+            )
     if not existsinfo:
         return {}
     seasons = existsinfo.seasons or {}
@@ -1566,9 +1637,13 @@ def not_exists(
     mediainfo = MediaInfo()
     # 复用已解析的类型，避免领域对象再次将 Agent 英文值按中文枚举解析。
     mediainfo.from_dict({**media_in.model_dump(), "type": mtype})
-    exist_flag, no_exists = DownloadChain().get_no_exists_info(
-        meta=meta, mediainfo=mediainfo
-    )
+    try:
+        with media_library_scope(member=_):
+            exist_flag, no_exists = DownloadChain().get_no_exists_info(
+                meta=meta, mediainfo=mediainfo, raise_on_query_failure=True,
+            )
+    except MediaServerQueryError as exc:
+        raise HTTPException(503, "媒体库查询未完成，请稍后重试") from exc
     media_source, media_id = resolve_media_identity(media=mediainfo)
     mediakey = build_media_key(media_source, media_id)
     if mediainfo.type in {MediaType.MOVIE, MediaType.MUSIC}:
@@ -1580,6 +1655,15 @@ def not_exists(
     return []
 
 
+def _library_reader(server: str, user: _SchemaTokenPayload, *, history: bool = True, paged: bool = False) -> Any:
+    """
+    统一选取按成员授权的本地视图或外部媒体服务器链，列表和详情共享相同的查询契约。
+    """
+    if server == LOCAL_SERVER:
+        return account_library(user, history=history, paged=paged)
+    return MediaServerChain()
+
+
 def _browse_user_options(username: Optional[str], server: str) -> dict[str, Any]:
     """
     选择当前用户的浏览身份，已绑定但失效时禁止回退配置账号。
@@ -1589,6 +1673,8 @@ def _browse_user_options(username: Optional[str], server: str) -> dict[str, Any]
     :return: 可传递给媒体查询链的用户名、可选绑定令牌及已持久化的远端用户标识
     :raises HTTPException: 已绑定凭据失效或无法解密时
     """
+    if server == LOCAL_SERVER:
+        return {}
     credential = get_user_mediaserver_credential(username, server, include_invalid=True)
     if credential is None:
         return {"username": username}
@@ -1615,7 +1701,7 @@ def set_played(
     :raises HTTPException: 未绑定账号或媒体服务器未确认写入时
     """
     if body.server == LOCAL_SERVER:
-        LocalLibrary(userinfo, history=False).mark_played(body.item_id, body.played)
+        account_library(userinfo, history=False).mark_played(body.item_id, body.played)
         return _SchemaResponse(success=True, data=body.played)
     credential = get_user_mediaserver_credential(userinfo.username, body.server)
     if credential is None:
@@ -1647,6 +1733,8 @@ def delete_item(
     :return: 确认删除时返回 `success=True, data=True`
     :raises HTTPException: 凭据失效、权限不足、条目不存在或服务端未确认删除时
     """
+    if body.server == LOCAL_SERVER:
+        raise HTTPException(400, "本地媒体库只读，不支持删除文件")
     credential = get_user_mediaserver_credential(userinfo.username, body.server, include_invalid=True)
     user_token: Optional[str] = None
     query_username: Optional[str] = userinfo.username
@@ -1769,6 +1857,29 @@ def _enrich_favorite_play_item(
     )
 
 
+def _visible_favorites(
+    service: MediaServerFavoriteService, user: _SchemaTokenPayload, server: Optional[str],
+    page: int, count: int, library: Any,
+) -> list[MediaServerFavoriteRecord]:
+    """
+    按原始时间顺序补齐可见收藏，失效本地记录不再回退到收藏快照。
+    """
+    visible: list[MediaServerFavoriteRecord] = []
+    offset = (page - 1) * count
+    cursor = 1
+    while len(visible) < offset + count:
+        batch = service.list_favorites(user.sub, server=server, page=cursor, count=100)
+        for record in batch:
+            if record.server != LOCAL_SERVER or (
+                library and library.aliases.get(record.item_id, record.item_id) in library.items
+            ):
+                visible.append(record)
+        if len(batch) < 100:
+            break
+        cursor += 1
+    return visible[offset:offset + count]
+
+
 @router.get("/favorites", summary="当前用户收藏的媒体库条目", response_model=List[_SchemaMediaServerPlayItem])
 def list_favorites(
     server: Optional[str] = None,
@@ -1787,19 +1898,28 @@ def list_favorites(
     :param favorite_service: 收藏用例服务
     :return: 与 `/latest` 结构一致的媒体卡片列表
     """
+    # 先检查本地授权再分页，撤权或移走的文件不占用位置。只为本页外部条目访问媒体服务器。
+    library = None
     try:
-        records = favorite_service.list_favorites(
-            userinfo.sub,
-            server=server,
-            page=page,
-            count=count,
-        )
+        if server and server != LOCAL_SERVER:
+            records = favorite_service.list_favorites(userinfo.sub, server=server, page=page, count=count)
+        else:
+            library = account_library(userinfo) if available(userinfo) else None
+            records = _visible_favorites(favorite_service, userinfo, server, page, count, library)
     except MediaServerFavoriteError as err:
         raise HTTPException(status_code=err.status, detail=str(err)) from err
     if not records:
         return []
     chain = MediaServerChain()
-    return [_enrich_favorite_play_item(record, chain=chain, username=userinfo.username) for record in records]
+    result = []
+    for record in records:
+        if record.server == LOCAL_SERVER and library:
+            item = library.card(library.require(record.item_id))
+            item.favorite = True
+            result.append(item)
+        elif record.server != LOCAL_SERVER:
+            result.append(_enrich_favorite_play_item(record, chain=chain, username=userinfo.username))
+    return result
 
 
 @router.get("/favorites/status", summary="查询单个条目是否已收藏", response_model=_SchemaResponse[bool])
@@ -1818,6 +1938,8 @@ def get_favorite_status(
     :param favorite_service: 收藏用例服务
     :return: data 为收藏状态布尔值
     """
+    if server == LOCAL_SERVER:
+        item_id = account_library(userinfo, item_id, history=False).require(item_id).item_id
     try:
         favorited = favorite_service.is_favorite(userinfo.sub, server, item_id)
     except MediaServerFavoriteError as err:
@@ -1846,8 +1968,22 @@ def set_favorite(
     year = body.year
     link = body.link
     use_cookies = body.use_cookies
-    if body.favorite and body.server == LOCAL_SERVER:
-        title = LocalLibrary(userinfo, body.item_id).require(body.item_id).title
+    target_item_id = body.item_id
+    if body.server == LOCAL_SERVER:
+        local_view = account_library(userinfo, body.item_id, history=False)
+        if body.favorite:
+            local_item = local_view.require(body.item_id)
+            target_item_id = local_item.item_id
+            title = local_item.title
+            server_type = server_type or local_item.server_type
+            item_type = item_type or local_item.item_type
+            media_type = media_type or local_item.media_type
+            year = year or (str(local_item.year) if local_item.year is not None else None)
+        else:
+            try:
+                target_item_id = local_view.require(body.item_id).item_id
+            except HTTPException:
+                target_item_id = body.item_id
     if body.favorite and not title:
         try:
             detail = MediaServerChain().item_detail(
@@ -1870,7 +2006,7 @@ def set_favorite(
         result = favorite_service.set_favorite(
             userinfo.sub,
             server=body.server,
-            item_id=body.item_id,
+            item_id=target_item_id,
             favorite=body.favorite,
             title=title,
             server_type=server_type,
@@ -1880,6 +2016,8 @@ def set_favorite(
             link=link,
             use_cookies=use_cookies,
         )
+        if not body.favorite and body.server == LOCAL_SERVER and target_item_id != body.item_id:
+            favorite_service.set_favorite(userinfo.sub, server=body.server, item_id=body.item_id, favorite=False)
     except MediaServerFavoriteError as err:
         raise HTTPException(status_code=err.status, detail=str(err)) from err
     return _SchemaResponse(success=True, data=result)
@@ -1900,7 +2038,14 @@ def latest(
     """
     if server == LOCAL_SERVER:
         size = max(1, min(count or 20, 50))
-        return LocalLibrary(userinfo).home(size, offset=(max(page or 1, 1) - 1) * size)
+        result_items = account_library(userinfo).home(size, offset=(max(page or 1, 1) - 1) * size)
+        _stamp_favorite_flags(
+            result_items,
+            server=server,
+            user_id=getattr(userinfo, "sub", None),
+            favorite_service=favorite_service,
+        )
+        return result_items
     credential = get_user_mediaserver_credential(userinfo.username, server)
     user_options: dict[str, Any] = {}
     if credential:
@@ -1961,10 +2106,8 @@ def playing(
     """
     获取媒体服务器正在播放条目；已绑定个人账号时严格使用绑定令牌，未绑定时按用户名回退。
     """
-    if server == LOCAL_SERVER:
-        return LocalLibrary(userinfo).home(max(1, min(count or 12, 100)), resume=True)
     result_items = _require_mediaserver_result(
-        MediaServerChain().playing(
+        _library_reader(server, userinfo).playing(
             server=server,
             count=count,
             query=_RESUME_QUERY,
@@ -1991,16 +2134,27 @@ def library(
     """
     获取媒体服务器媒体库列表；已绑定个人账号时严格使用绑定令牌，未绑定时按用户名回退。
     """
-    if server == LOCAL_SERVER:
-        return LocalLibrary(userinfo, history=False).libraries()
     return _require_mediaserver_result(
-        MediaServerChain().librarys(
+        _library_reader(server, userinfo, history=False).librarys(
             server=server,
             hidden=hidden if hidden is not None else False,
             query=_LIBRARY_QUERY,
             **_browse_user_options(userinfo.username, server),
         )
     )
+
+
+@router.get("/wallpapers", summary="当前用户可见的媒体库壁纸", response_model=list[str])
+def member_wallpapers(response: Response, user: _SchemaTokenPayload = Depends(verify_token)) -> list[str]:
+    """
+    与匿名登录页的全局缓存隔离。其他壁纸来源和没有本地图片的账号沿用已有来源。
+    """
+    response.headers["Cache-Control"] = "private, no-store"
+    if get_chain_runtime_config_snapshot().wallpaper == "mediaserver" and available(user):
+        images: list[str] = account_library(user, history=False).wallpapers(10)
+        if images:
+            return images
+    return WallpaperHelper().get_wallpapers()
 
 
 @router.get(
@@ -2043,14 +2197,7 @@ def browse_library(
     :param favorite_service: 可选收藏用例服务，用于批量回填当前用户收藏状态
     :return: 分页浏览结果
     """
-    if server == LOCAL_SERVER:
-        local_page = LocalLibrary(userinfo).browse(
-            offset=start_index, limit=limit, library_id=library_id, parent_id=parent_id, item_type=item_type,
-            genre=genre, year=year, played_filter=played_filter, sort_by=sort_by, sort_order=sort_order, keyword=keyword,
-        )
-        _stamp_favorite_flags(local_page.items, server=server, user_id=userinfo.sub, favorite_service=favorite_service)
-        return _SchemaResponse(success=True, data=local_page)
-    page = MediaServerChain().browse_items(
+    page = _library_reader(server, userinfo, paged=True).browse_items(
         server=server,
         library_id=library_id,
         parent_id=parent_id,
@@ -2095,7 +2242,7 @@ def browse_library_index(
     :return: 媒体库名称索引
     """
     try:
-        index = MediaServerChain().browse_index(
+        index = _library_reader(query.server, userinfo).browse_index(
             query, account=userinfo.sub or userinfo.username or "",
             **_browse_user_options(userinfo.username, query.server),
         )
@@ -2125,9 +2272,7 @@ def library_filters(
     :param userinfo: 已验证的访问令牌
     :return: 可用筛选项模型
     """
-    if server == LOCAL_SERVER:
-        return _SchemaResponse(success=True, data=LocalLibrary(userinfo, history=False).filters(library_id))
-    options = MediaServerChain().filter_options(
+    options = _library_reader(server, userinfo, history=False).filter_options(
         server=server, library_id=library_id, **_browse_user_options(userinfo.username, server)
     )
     return _SchemaResponse(
@@ -2160,16 +2305,21 @@ def item_detail(
     :return: 条目完整详情
     :raises HTTPException: 未找到条目时返回 404
     """
-    if server == LOCAL_SERVER:
-        local_detail = LocalLibrary(userinfo).detail(itemid)
-        _stamp_favorite_flags([local_detail], server=server, user_id=userinfo.sub, favorite_service=favorite_service)
-        return _SchemaResponse(success=True, data=local_detail)
-    chain = MediaServerChain()
     servers = [server] if server else [c.name for c in get_mediaserver_configs() if c.name]
+    if not server and available(userinfo) and LOCAL_SERVER not in servers:
+        servers.append(LOCAL_SERVER)
     for server_name in servers:
         if not server_name:
             continue
-        detail = chain.item_detail(server=server_name, item_id=itemid, **_browse_user_options(userinfo.username, server_name))
+        try:
+            detail = _library_reader(server_name, userinfo).item_detail(
+                server=server_name, item_id=itemid, **_browse_user_options(userinfo.username, server_name)
+            )
+        except HTTPException as exc:
+            if not server and exc.status_code == status.HTTP_404_NOT_FOUND:
+                detail = None
+            else:
+                raise
         if detail:
             if favorite_service is not None and userinfo.sub:
                 try:
@@ -2207,11 +2357,7 @@ def item_seasons(
     :return: 季卡片列表
     """
     _ = page, count
-    if server == LOCAL_SERVER:
-        local = LocalLibrary(userinfo)
-        local.require(itemid)
-        return _SchemaResponse(success=True, data=local.browse(offset=0, limit=len(local.items), parent_id=itemid).items)
-    seasons = MediaServerChain().seasons(
+    seasons = _library_reader(server, userinfo).seasons(
         server=server, item_id=itemid, **_browse_user_options(userinfo.username, server)
     )
     if seasons is None:
@@ -2246,17 +2392,7 @@ def item_season_episodes(
     :return: 单集卡片列表
     """
     _ = page, count
-    if server == LOCAL_SERVER:
-        local = LocalLibrary(userinfo)
-        itemid = local.require(itemid).item_id
-        if season_id:
-            season_id = local.require(season_id).item_id
-        rows = sorted((entry for entry in local.items.values() if entry.series_id == itemid and
-                       entry.item_type == "Episode" and (entry.season_id == season_id if season_id else
-                       season is None or entry.season_number == season)),
-                      key=lambda entry: (entry.season_number or 0, entry.episode_number or 0))
-        return _SchemaResponse(success=True, data=list(rows))
-    episodes = MediaServerChain().season_episodes(
+    episodes = _library_reader(server, userinfo).season_episodes(
         server=server,
         item_id=itemid,
         season_id=season_id,
@@ -2361,9 +2497,12 @@ def report_progress(
     :return: 包含同步模式与账号绑定建议的结构化回执
     """
     if payload.server == LOCAL_SERVER:
-        local = LocalLibrary(userinfo, payload.item_id)
+        local = account_library(userinfo, payload.item_id)
+        accepted = local.report(payload)
+        if accepted and payload.state != "playing":
+            MediaServerChain().notify_local_playback(local.require(payload.item_id), payload)
         return _SchemaResponse(success=True, data=_SchemaMediaServerProgressReportResult(
-            reported=local.report(payload), mode="userdata", play_session_id=payload.play_session_id,
+            reported=accepted, mode="userdata", play_session_id=payload.play_session_id,
         ))
     conf = _find_mediaserver_config(payload.server)
     server_type = (conf.type or "").strip().casefold() if conf and conf.type else ""
@@ -2556,6 +2695,41 @@ def unbind_account(
         success=True,
         message="已解除媒体服务器账号绑定" if removed else "当前服务器未绑定账号",
     )
+
+
+async def _local_members(
+    admin: ApiPrincipal = Depends(get_current_active_superuser_async),
+    service: UserService = Depends(get_user_service),
+) -> dict[int, str]:
+    """
+    仅允许本地管理员管理目录和成员，禁止渠道代理令牌读取服务器路径。
+    """
+    if getattr(admin, "authorization_id", None):
+        raise HTTPException(403, "请使用管理员账号")
+    return {user.id: user.name for user in await service.list()
+            if user.is_active and user.account_type == "local" and not user.is_superuser}
+
+
+@router.get("/local-libraries", summary="读取本地媒体库配置", response_model=_SchemaResponse[LibrarySettings])
+def read_local_libraries(
+    response: Response, members: dict[int, str] = Depends(_local_members),
+) -> _SchemaResponse[LibrarySettings]:
+    """
+    返回当前配置及可授权的成员，管理数据不允许客户端缓存。
+    """
+    response.headers["Cache-Control"] = "private, no-store"
+    return _SchemaResponse(success=True, data=manage_libraries(members))
+
+
+@router.post("/local-libraries", summary="编辑本地媒体库或刷新索引", response_model=_SchemaResponse[LibrarySettings])
+def edit_local_libraries(
+    body: LibraryChange, response: Response, members: dict[int, str] = Depends(_local_members),
+) -> _SchemaResponse[LibrarySettings]:
+    """
+    按版本更新指定库，移除操作只撤销目录配置。
+    """
+    response.headers["Cache-Control"] = "private, no-store"
+    return _SchemaResponse(success=True, data=manage_libraries(members, body))
 
 
 def _local_visible(userinfo: _SchemaTokenPayload = Depends(verify_token)) -> bool:
