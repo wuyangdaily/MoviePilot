@@ -2,6 +2,7 @@
 本地媒体库只读目录、元数据探测及按需兼容流。只接受部署者显式提供的根目录。
 """
 
+import base64
 import hashlib
 import json
 import math
@@ -10,20 +11,24 @@ import re
 import shutil
 import subprocess
 import time
+from collections import defaultdict
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from copy import copy
 from dataclasses import dataclass
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from stat import S_ISDIR
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import BoundedSemaphore, Lock, RLock
 from typing import Any, Literal, Optional, Self, cast
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from lxml import etree
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+from PIL import Image, ImageOps
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, computed_field
 from pydantic_core import from_json, to_json
 
 from app.adapters.cache.localmedia import IndexCache
@@ -38,7 +43,13 @@ from app.runtime.execution import OwnedThreadPoolExecutor, submit_with_context
 from app.runtime.settings import get_runtime_setting
 from app.schemas.file import FileItem
 from app.schemas.media import normalize_media_source
-from app.schemas.mediaserver import LocalScanStatus, MediaServerChapter, MediaServerMediaSource, MediaServerMediaStream
+from app.schemas.mediaserver import (
+    LOCAL_MEDIA_SERVER,
+    LocalScanStatus,
+    MediaServerChapter,
+    MediaServerMediaSource,
+    MediaServerMediaStream,
+)
 from app.schemas.types import MediaSource
 
 _VIDEO = frozenset({".mp4", ".mkv", ".m4v", ".mov", ".avi", ".webm", ".mts", ".m2ts", ".ts", ".iso", ".strm"})
@@ -54,6 +65,9 @@ _INPUT = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm
 # 仅供内部生成的临时回环地址使用，禁用代理和本机文件协议。
 _SMB_INPUT = ["-protocol_whitelist", "http,tcp", "-http_proxy", "", *_INPUT[2:]]
 SEGMENT_SECONDS = 6
+_COVER_BYTES = 5 * 1024 * 1024
+# 本地图片负索引中，前三项留给作品海报、背景和剧照。
+COVER_INDEX = -4
 
 
 class LocalFolder(BaseModel):
@@ -70,6 +84,14 @@ class LocalFolder(BaseModel):
     merge_group: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,48}$", description="共享 TMDB 身份的库组")
     convert: bool = Field(default=False, description="是否允许按需生成兼容流")
     allowed_ratings: dict[int, list[str]] = Field(default_factory=dict, description="按成员编号指定允许观看的 NFO 分级")
+    cover_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$", description="上传封面的服务端随机标识")
+
+    @computed_field(description="当前分库可用的同源封面地址")
+    def cover_url(self) -> str | None:
+        """
+        设置页复用成员浏览接口的封面地址，响应中不内联图片内容。
+        """
+        return library_cover_url(self.cover_id)
 
     @property
     def remote(self) -> StorageDirectory | None:
@@ -118,6 +140,8 @@ class LibraryChange(BaseModel):
     id: str = Field(default="", description="已有库的固定标识，新增时留空")
     name: str = Field(default="", max_length=100, description="用户可见的库名")
     root: str = Field(default="", description="存储内绝对路径")
+    cover_data: str | None = Field(default=None, repr=False, max_length=4 * ((_COVER_BYTES + 2) // 3),
+                                   description="保存时上传的 Base64 图片，空串移除，省略保留")
     storage: str | None = Field(default=None, min_length=1, description="省略时沿用已有存储，新目录默认为本地")
     merge_group: str = Field(default="", description="按 TMDB 编号合并版本的库组")
     convert: StrictBool = Field(default=False, description="是否允许按需转换")
@@ -227,6 +251,7 @@ def _changed_folder(change: LibraryChange, others: list[LocalFolder], members: d
                for uid, values in change.allowed_ratings.items()}
     try:
         return LocalFolder(id=change.id or uuid4().hex, root=root, name=name, storage=storage, storage_type=kind,
+                           cover_id=previous.cover_id if previous else None,
                            merge_group=change.merge_group.strip(),
                            convert=change.convert and (storage == "local" or kind == "smb"),
                            users=sorted(set(change.users)), allowed_ratings=ratings)
@@ -289,7 +314,99 @@ def _edit_settings(document: dict[str, Any], change: LibraryChange, config: Path
     folder = _changed_folder(change, others, members, config, previous)
     if index == len(rows):
         rows.append({})
-    rows[index].update(folder.model_dump(mode="json"))
+    if change.cover_data is not None:
+        folder.cover_id = uuid4().hex if change.cover_data else None
+    rows[index].update(folder.model_dump(mode="json", exclude_computed_fields=True))
+
+
+def _cover_path(config: Path, cover_id: str) -> Path:
+    """
+    文件名仅使用服务端生成且经过校验的封面编号，不接收原始文件名或媒体目录。
+    """
+    if not re.fullmatch(r"[a-f0-9]{32}", cover_id):
+        raise ValueError("封面编号无效")
+    return config / f"library-cover-{cover_id}.jpg"
+
+
+def _cover_image(encoded: str) -> bytes:
+    """
+    限制上传大小和解码像素，校正方向并重新编码，去除原图定位等附加信息。
+
+    :param encoded: 不含数据网址前缀的 Base64 图片
+    :return: 长边不超过 1600 像素的静态 JPEG
+    """
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+        if len(raw) > _COVER_BYTES:
+            raise ValueError
+        with Image.open(BytesIO(raw), formats=("JPEG", "PNG", "WEBP")) as source:
+            if source.width * source.height > 24_000_000:
+                raise ValueError
+            source.thumbnail((1600, 1600))
+            image = ImageOps.exif_transpose(source).convert("RGB")
+            image.info.clear()
+            output = BytesIO()
+            image.save(output, "JPEG", quality=88)
+            return output.getvalue()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValueError("请上传不超过 5 MB、2400 万像素的 JPG、PNG 或 WebP 图片") from exc
+
+
+def _save_with_cover(path: Path, revision: str, document: dict[str, Any], change: LibraryChange,
+                     members: dict[int, str]) -> str:
+    """
+    先写新图再提交配置，版本冲突时回收新图。仅在提交成功后移除不再引用的旧封面。
+    """
+    before = {row["cover_id"] for row in document["folders"] if row.get("cover_id")}
+    _edit_settings(document, change, path.parent, members)
+    after = {row["cover_id"] for row in document["folders"] if row.get("cover_id")}
+    cleanup: set[str] = set()
+    try:
+        for key in after - before:
+            image = _cover_image(change.cover_data or "")
+            with _cover_path(path.parent, key).open("xb") as output:
+                cleanup.add(key)
+                output.write(image)
+        revision = _save_settings(path, revision, document)
+        cleanup = before - after
+        return revision
+    finally:
+        for key in cleanup:
+            with suppress(OSError):
+                _cover_path(path.parent, key).unlink(missing_ok=True)
+
+
+def library_cover_url(cover_id: str | None) -> str | None:
+    """
+    图片丢失时保留作品海报回退，替换时使用新地址隔离客户端缓存。
+
+    :param cover_id: 配置保存的封面编号，旧版配置可为空
+    :return: 需要重新鉴权的站内图片地址
+    """
+    if not cover_id:
+        return None
+    config = Path(get_runtime_setting("CONFIG_PATH")).resolve()
+    if not contained(config, _cover_path(config, cover_id)):
+        return None
+    return "/api/v1/mediaserver/chapter-image?" + urlencode({
+        "server": LOCAL_MEDIA_SERVER, "itemid": cover_id, "index": COVER_INDEX,
+    })
+
+
+def library_cover(cover_id: str, user_id: int | None, administrator: bool) -> bytes | None:
+    """
+    每次取图都按当前配置重新核对分库授权，不加载作品索引或访问远程存储。
+
+    :return: 可见分库的封面内容，已撤权、已替换或文件不可用时返回空值
+    """
+    if not any(folder.cover_id == cover_id for folder in folders(user_id, administrator)):
+        return None
+    config = Path(get_runtime_setting("CONFIG_PATH")).resolve()
+    path = _cover_path(config, cover_id)
+    try:
+        return path.read_bytes() if contained(config, path) else None
+    except OSError:
+        return None
 
 
 def library_settings(members: dict[int, str], change: LibraryChange | None = None, *,
@@ -309,9 +426,10 @@ def library_settings(members: dict[int, str], change: LibraryChange | None = Non
         if change:
             if change.revision != revision:
                 raise StaleLibrarySettings
-            _edit_settings(document, change, config, members)
-            if change.action not in ("refresh", "stop"):
-                revision = _save_settings(path, revision, document)
+            if change.action in ("refresh", "stop"):
+                _edit_settings(document, change, config, members)
+            else:
+                revision = _save_with_cover(path, revision, document, change, members)
             if change.action != "stop":
                 _nfo.cache_clear()
         result = LibrarySettings(revision=revision, enabled=document["enabled"], folders=document["folders"], members=members)
@@ -416,13 +534,13 @@ class DirectorySnapshot:
     :param children: 非隐藏的直接子目录
     :param videos: 视频文件及其修改时间
     :param sidecars: 描述文件和海报的变更标记
+    :param metadata: 远端枚举时核对的 NFO 字段，本机目录为空
     """
 
     stamp: _Stamp
     children: tuple[Path, ...]
     videos: dict[Path, int]
     sidecars: dict[str, _Stamp]
-    # 存储流的 NFO 与清单同批确认。只读源文件分级，不保存成员权限，播放前重新核验。
     metadata: dict[str, dict[str, str]] | None = None
 
 
@@ -652,15 +770,18 @@ class _DirectoryState:
     仅常驻本代身份、根属性和校验摘要。清单按需读回，任何缺失都要求重新核对真实存储。
     """
 
-    def __init__(self, root: Path, category: str):
+    def __init__(self, root: Path, category: str, *, partitioned: bool = False):
         """
         初始化单个根目录的清单状态，状态受具体扫描器的刷新锁保护。
 
         :param root: 当前存储内的绝对目录
         :param category: 本地兼容版本或包含远端实例摘要的版本号
+        :param partitioned: 远端目录采用按目录摘要寻址的可独立验证分块
         """
         self.root = root
         self._category = category
+        self._partitioned = partitioned
+        self._parts: dict[str, tuple[int, bytes]] | None = None
         self._slot = -1
         self._destination: int | None = None
         self.cache = index_cache(root, category)
@@ -676,7 +797,10 @@ class _DirectoryState:
         """
         if not self._digest or not self.stamp:
             return {}
-        return dict(slot=self._slot, digest=self._digest.hex(), stamp=list(self.stamp), count=self.count)
+        result = dict(slot=self._slot, digest=self._digest.hex(), stamp=list(self.stamp), count=self.count)
+        if self._parts is not None:
+            result["parts"] = [(prefix, slot, digest.hex()) for prefix, (slot, digest) in self._parts.items()]
+        return result
 
     def resume(self, manifest: dict[str, Any]) -> None:
         """
@@ -688,6 +812,8 @@ class _DirectoryState:
         self._digest = bytes.fromhex(manifest["digest"])
         self.stamp = cast(_Stamp, tuple(manifest["stamp"]))
         self.count = manifest["count"]
+        self._parts = ({prefix: (slot, bytes.fromhex(digest)) for prefix, slot, digest in manifest["parts"]}
+                       if "parts" in manifest else None)
 
     def stage(self) -> Self:
         """
@@ -714,16 +840,12 @@ class _DirectoryState:
             self.version = object()
             self.stamp = self._digest = self._pending = None
             self.count = 0
+            self._parts = None
             return
-        rows = {}
-        for path, entry in entries.items():
-            row: list[Any] = [entry.stamp, [child.name for child in entry.children],
-                              {video.name: modified for video, modified in entry.videos.items()}, entry.sidecars]
-            if entry.metadata is not None:
-                row.append(entry.metadata)
-            rows[identity(str(path))] = row
-        data = to_json(rows)
-        del rows
+        if self._partitioned:
+            self._publish_parts(entries)
+            return
+        data = to_json({identity(str(path)): self._row(entry) for path, entry in entries.items()})
         digest = hashlib.sha256(data).digest()
         if digest == self._digest:
             return
@@ -737,6 +859,132 @@ class _DirectoryState:
             self._destination = None
         self._digest = digest if self.cache.write(data) else None
 
+    @staticmethod
+    def _row(entry: DirectorySnapshot) -> list[Any]:
+        """
+        保存单层相对文件名，目录边界由枚举阶段核对。
+        """
+        row: list[Any] = [entry.stamp, [child.name for child in entry.children],
+                          {video.name: modified for video, modified in entry.videos.items()}, entry.sidecars]
+        if entry.metadata is not None:
+            row.append(entry.metadata)
+        return row
+
+    def _part(self, prefix: str, slot: int) -> IndexCache:
+        """
+        每个分块独立交替写入，校准过程中保持已发布分块可读。
+        """
+        return index_cache(self.root, f"{self._category}-part-{prefix}-{slot}")
+
+    def _publish_parts(self, entries: dict[Path, DirectorySnapshot]) -> None:
+        """
+        每次仅编码一个目录分块，全部写成功后才形成可持久化的目录回执。
+        """
+        buckets: dict[str, list[tuple[str, Path]]] = defaultdict(list)
+        for path in entries:
+            key = identity(str(path))
+            buckets[key[:2]].append((key, path))
+        previous = self._parts or {}
+        parts: dict[str, tuple[int, bytes]] = {}
+        for prefix, bucket in sorted(buckets.items()):
+            data = to_json({key: [str(path.relative_to(self.root)), self._row(entries[path])]
+                            for key, path in sorted(bucket)})
+            digest = hashlib.sha256(data).digest()
+            old = previous.get(prefix)
+            if old and old[1] == digest and self._part(prefix, old[0]).verified(digest):
+                parts[prefix] = old
+            else:
+                slot = 1 - old[0] if old else 0
+                if not self._part(prefix, slot).write(data):
+                    self.version = object()
+                    self._pending = entries
+                    self._digest = None
+                    self.stamp, self.count = entries[self.root].stamp, len(entries)
+                    return
+                parts[prefix] = slot, digest
+        digest = hashlib.sha256(to_json([(key, value[1].hex()) for key, value in parts.items()])).digest()
+        if digest != self._digest:
+            self.version = object()
+            self._pending = entries
+        self._parts, self._digest = parts, digest
+        self.stamp, self.count = entries[self.root].stamp, len(entries)
+        self._destination = None
+
+    def _rows(self, paths: set[Path] | None = None) -> dict[str, Any] | None:
+        """
+        只读取所需路径所在的已发布分块。旧版单块清单兼容读取，后台校准后转为分块。
+        """
+        if not self._digest:
+            return None
+        renew = self._destination is not None
+        if self._parts is None:
+            data = self.cache.verified(self._digest, renew=renew)
+            if not data:
+                return None
+            if paths is None:
+                return cast(dict[str, Any], from_json(data, cache_strings=False))
+            return self._legacy_rows(data, paths)
+        prefixes = self._parts.keys() if paths is None else {identity(str(path))[:2] for path in paths}
+        result = {}
+        for prefix in prefixes:
+            if part := self._parts.get(prefix):
+                data = self._part(prefix, part[0]).verified(part[1], renew=renew)
+                if not data:
+                    return None
+                result.update(from_json(data, cache_strings=False))
+        return result
+
+    @staticmethod
+    def _legacy_rows(data: bytes, paths: set[Path]) -> dict[str, Any]:
+        """
+        旧缓存已通过摘要核对。按顶层目录键定位，只解码指定行，扫描提交后自然迁移。
+        """
+        rows = {}
+        # 顶层的值固定以属性数组开头。引号转义、子目录文件名和 NFO 值不会匹配该边界。
+        boundaries = re.compile(rb'[,{]"([a-f0-9]{32})":(?=\[\[)')
+        keys = {identity(str(path)).encode() for path in paths}
+        if len(keys) <= 4:
+            for key in keys:
+                marker = b'"' + key + b'":[['
+                start = data.find(marker)
+                if start < 1 or data[start - 1] not in (44, 123):
+                    continue
+                start += len(marker) - 2
+                end = boundaries.search(data, start)
+                rows[key.decode()] = from_json(data[start:end.start() if end else -1], cache_strings=False)
+            return rows
+        previous = None
+        for match in boundaries.finditer(data):
+            if previous is not None and previous[1] in keys:
+                rows[previous[1].decode()] = from_json(data[previous.end():match.start()], cache_strings=False)
+            previous = match
+        if previous is not None and previous[1] in keys:
+            rows[previous[1].decode()] = from_json(data[previous.end():-1], cache_strings=False)
+        return rows
+
+    @staticmethod
+    def _entry(path: Path, row: list[Any]) -> DirectorySnapshot:
+        """
+        仅为调用者需要的目录还原路径对象。
+        """
+        stamp, children, videos, sidecars = row[:4]
+        return DirectorySnapshot(tuple(stamp), tuple(path / name for name in children),
+                                 {path / name: value for name, value in videos.items()},
+                                 {name: tuple(value) for name, value in sidecars.items()},
+                                 row[4] if len(row) == 5 else None)
+
+    def select(self, paths: set[Path]) -> dict[Path, DirectorySnapshot]:
+        """
+        附属文件与 STRM 只查看已提交的目录，不因读请求扫库或替换正在发布的代号。
+        """
+        if self._pending is not None:
+            return {path: entry for path in paths if (entry := self._pending.get(path)) is not None}
+        rows = self._rows(paths)
+        if rows is None:
+            raise OSError("本地媒体目录分块不可用")
+        return {path: self._entry(path, row[1] if self._parts is not None else row)
+                for path in paths if (row := rows.get(identity(str(path))))}
+
     def restore(self) -> dict[Path, DirectorySnapshot]:
         """
         仅复用已核验摘要的同代字节，禁止从部分缓存推断删除。
@@ -745,14 +993,13 @@ class _DirectoryState:
         """
         if self._pending is not None:
             return self._pending
-        if not self._digest:
-            return {}
-        data = self.cache.verified(self._digest, renew=self._destination is not None)
-        if not data:
-            # 即使真实目录没变化，重新枚举后也要补写丢失的缓存并交给当前读者。
+        if self._parts is not None and self._digest:
+            return self._restore_parts()
+        rows = self._rows()
+        if rows is None:
+            # 同样的目录内容也必须补写已丢失的缓存。
             self._digest = None
             return {}
-        rows = from_json(data, cache_strings=False)
         result = {}
         pending = [self.root]
         while pending:
@@ -760,14 +1007,28 @@ class _DirectoryState:
             row = rows.get(identity(str(path)))
             if not row or path in result:
                 return {}
-            stamp, children, videos, sidecars = row[:4]
-            entry = DirectorySnapshot(tuple(stamp), tuple(path / name for name in children),
-                                      {path / name: value for name, value in videos.items()},
-                                      {name: tuple(value) for name, value in sidecars.items()},
-                                      row[4] if len(row) == 5 else None)
+            entry = self._entry(path, row)
             result[path] = entry
             pending.extend(reversed(entry.children))
         return result if len(result) == self.count else {}
+
+    def _restore_parts(self) -> dict[Path, DirectorySnapshot]:
+        """
+        校准时逐块还原目录。新分块含同代相对路径，避免反序列化后的原始目录字典和快照同时驻留。
+        """
+        entries: dict[Path, DirectorySnapshot] = {}
+        for prefix, (slot, digest) in (self._parts or {}).items():
+            data = self._part(prefix, slot).verified(digest, renew=self._destination is not None)
+            if not data:
+                self._digest = None
+                return {}
+            for relative, row in from_json(data, cache_strings=False).values():
+                path = self.root / relative
+                entries[path] = self._entry(path, row)
+        if len(entries) != self.count or self.root not in entries:
+            self._digest = None
+            return {}
+        return entries
 
     def release(self, entries: dict[Path, DirectorySnapshot] | None = None) -> None:
         """
@@ -879,6 +1140,12 @@ class _SnapshotReader:
         """仅用于确定是否需要等待后台任务，授权及提交仍须核实目录身份。"""
         return self._complete
 
+    def readable(self) -> bool:
+        """
+        确认已发布的目录仍能以原存储身份读取。
+        """
+        raise NotImplementedError
+
     def version(self, generation: int) -> object:
         """
         核对来源后取得当前代号，由具体存储实现。
@@ -933,6 +1200,15 @@ class _SnapshotReader:
         _, entries = self.snapshot(generation)
         self.release(entries)
         return entries
+
+    def select(self, paths: set[Path]) -> dict[Path, DirectorySnapshot]:
+        """
+        将身份校验和定点读取绑定在同一代目录上，查询期间不获取未发布清单。
+        """
+        with self._lock:
+            if not self.readable():
+                return {}
+            return self._state.select(paths)
 
     def release(self, entries: dict[Path, DirectorySnapshot]) -> None:
         """
@@ -1205,7 +1481,8 @@ class StorageTree(_SnapshotReader):
         """只持有提供方类型、实例编号和根路径，不缓存上游链接或登录信息。"""
         self.directory = directory
         self._lock = RLock()
-        self._state = _DirectoryState(directory.root, identity("storage-v1", directory.storage, directory.kind))
+        self._state = _DirectoryState(directory.root, identity("storage-v1", directory.storage, directory.kind),
+                                      partitioned=True)
         self._complete = False
         self._forced = False
         self._refreshing = False
@@ -1497,17 +1774,24 @@ def rating_allowed(root: Path, path: Path, allowed: set[str]) -> bool:
 
 
 def storage_contains(folder: LocalFolder, path: Path) -> bool:
-    """STRM 只能打开当前存储目录清单内可播放的目标，不可跨目录或再次解析指针文件。"""
+    """
+    STRM 只能打开当前存储目录清单内可播放的目标，不可跨目录或再次解析指针文件。
+    """
     if path.suffix.lower() == ".strm" or not validate_storage_path(path) or not path.is_relative_to(folder.root):
         return False
-    entry = folder_tree(folder).read(0).get(path.parent)
-    return bool(entry and path in entry.videos)
+    try:
+        entry = folder_tree(folder).select({path.parent}).get(path.parent)
+        return bool(entry and path in entry.videos)
+    except OSError:
+        return False
 
 
 def storage_sidecars(folder: LocalFolder, path: Path) -> list[Path]:
-    """从已确认的直接子项提取字幕或歌词候选，不允许客户端提供存储路径。"""
+    """
+    从已确认的直接子项提取字幕或歌词候选，不允许客户端提供存储路径。
+    """
     try:
-        entry = folder_tree(folder).read(0).get(path.parent)
+        entry = folder_tree(folder).select({path.parent}).get(path.parent)
         return [path.parent / name for name in entry.sidecars] if entry else []
     except OSError:
         return []
@@ -1531,15 +1815,13 @@ class Sidecars:
     """
 
     def __init__(self, root: Path, directories: dict[Path, DirectorySnapshot], *,
-                 progress: Callable[[int, int], None] | None = None):
+                 remote: bool = False, progress: Callable[[int, int], None] | None = None):
         """
         按文件版本复用描述信息，并发读取尚未收录的 NFO。
         """
         self.directories = directories
         self._entries: dict[Path, dict[str, str]] = {}
-        if directories.get(root) and directories[root].metadata is not None:
-            self._entries = {directory / name: tags for directory, row in directories.items()
-                             for name, tags in (row.metadata or {}).items()}
+        if remote or (directories.get(root) and directories[root].metadata is not None):
             return
         location = IndexCache(_cache_file(root, "nfo-v1"))
         cache = location.load()
@@ -1587,6 +1869,8 @@ class Sidecars:
         """
         仅匹配这批已验证目录内的描述文件。
         """
+        if (entry := self.directories.get(path.parent)) and entry.metadata is not None:
+            return entry.metadata.get(path.name)
         return self._entries.get(path)
 
     def has_art(self, path: Path) -> bool:
