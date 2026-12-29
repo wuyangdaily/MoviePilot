@@ -47,7 +47,7 @@
 调用 `POST /api/v1/subscribe/` 时，省略 `search_interval` 会继承识别后媒体类型的默认订阅规则。
 传入 1 至 8760 的整数可单独指定小时数，显式传入 `null` 则跟随系统周期。修改默认规则不影响已有订阅。
 
-### 订阅活动日期筛选（REST）
+### 订阅活动日期筛选与资源详情（REST）
 
 `GET /api/v1/subscribe/{id}/activity` 保留 `history`、`kind`、`days`、`before` 与 `limit`。
 需要精确查询本地日期时，使用带时区的起始时间（`since`）和截止时间（`until`），两者必须成对提供；
@@ -56,6 +56,11 @@
 服务端将边界归一化为 UTC 毫秒精度后再查询，响应分页对象增加
 `supports_date_filter: true`。该字段用于客户端判断后端能力，不新增 MCP operation；未提供边界时
 `days` 的旧行为不变。
+
+`GET /api/v1/subscribe/{subscription_id}/activity/{event_id}` 的 `details.resources[]` 记录本轮资源判断。
+如果搜索或刷新能确定排除资源的优先级规则组，`reason` 会包含组名。引擎提供逐档记录时，
+`priority_levels` 按检查顺序给出该组的档位 `priority`（从 1 开始）、当时的表达式 `expression`
+和条件判定 `reason`。历史记录、缺少明细的引擎或其他拒绝原因可省略该数组。
 
 ### 电视剧单集标识
 
@@ -402,15 +407,18 @@ CORS 暴露 History 与既有 Control 头。未知或重复协商头、未经协
 ### 已保存规则组的逐档测试
 
 `filter.test` 对应 `GET /api/v1/system/ruletest`。将 `title`、`rulegroup_name`、可选的
-`subtitle` 和 `trace=true` 放入 `query`。服务端识别媒体后，使用宿主过滤器的 Python
-匹配路径逐档检查，返回 `data.levels`。每项包含从 1 开始的 `priority`、原始档位表达式
+`subtitle` 和 `trace=true` 放入 `query`。服务端识别媒体后，调用与订阅匹配相同的
+`filter_torrents`。Rust 或 Python 在本次过滤中记录实际执行的档位，返回 `data.levels`。
+每项包含从 1 开始的 `priority`、原始档位表达式
 `expression`、`status`、`reason` 和按求值顺序去重的 `rule_ids`。首次命中的档位标为
 `matched`，之前未命中的档位标为 `failed`，后续档位标为 `skipped`。媒体类型或分类
 不适用时跳过整组。短路分支不会执行。测试资源仅含标题和副标题，其余种子字段使用默认值。
 
 逐档测试完成时 `success=true`，全部未命中或全部跳过均返回 `matched=false` 和
 `priority=null`。未找到组、媒体识别或过滤执行失败时返回 `success=false`。省略
-`trace` 时沿用原过滤调用及其失败语义，响应省略 `levels`。
+`trace` 时沿用原过滤调用及其失败语义，响应省略 `levels`。旧版 Rust 扩展只能提供最终结果，
+插件也可能返回独立候选或改动待筛选的资源和组。此时 `levels` 可能为空或省略。逐档测试中，
+插件选中资源但未指定优先级时，返回 `matched=true` 和 `priority=null`。
 
 ### 资源搜索诊断
 
@@ -1380,6 +1388,6 @@ REST 调用示例：
 
 ### 自有目录媒体库
 
-可选的 [本地媒体库](local-media-library.md) 复用现有 REST 媒体库浏览、详情、选版、播放、字幕、预览及进度接口。仅在当前账号获授权时，`/api/v1/mediaserver/clients` 列出 `type=local`、`name=MoviePilot Local`。沿用返回的条目和版本标识，清单内所有资源和分片均须独立携带同源授权。媒体源标识对客户端不透明，不从文件名拼接。无需第三方服务器账号。此入口不提供媒体文件写入或删除，也不增加 MCP 工具。
+可选的 [本地媒体库](local-media-library.md) 复用现有 REST 媒体库浏览、详情、选版、播放、字幕、预览及进度接口。仅在当前账号获授权时，`/api/v1/mediaserver/clients` 列出 `type=local`、`name=MoviePilot Local`。沿用返回的条目和版本标识，清单内所有资源和分片均须独立携带同源授权。媒体源标识对客户端不透明，不从文件名拼接。SMB 分库可通过 `convert` 启用按需转换。可用时原画的 `compatible_source_id` 指向同一文件在 `media_sources` 中的自适应版本。无需第三方服务器账号。此入口不提供媒体文件写入或删除，也不增加 MCP 工具。
 
 发现页可使用 `POST /api/v1/media/status` 返回的 `server` 和 `item_id` 打开已授权条目。查询季集或播放地址时一并传递服务器名称。播放响应保留 `server_type`，本地库为 `local`。已登录用户通过 `GET /api/v1/mediaserver/wallpapers` 读取可见壁纸，匿名壁纸接口不返回本地库资源。

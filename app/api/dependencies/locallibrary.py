@@ -30,10 +30,10 @@ from app.adapters.mediastream import (
     storage_stream_response,
 )
 from app.adapters.system import locallibrary as files
-from app.adapters.system.readonlystorage import storage_account, storage_labels
+from app.adapters.system.readonlystorage import StorageDirectory, storage_account, storage_labels
 from app.api.principal import ApiPrincipal
 from app.application.danmaku import is_danmaku_enabled
-from app.application.localrefresh import local_scan_status, request_local_scan, stop_local_scan
+from app.application.localrefresh import local_scan_status, managed_local_scan, request_local_scan, stop_local_scan
 from app.application.mediaserver import MediaServerItemUnavailable, get_builtin_media_config, media_library_scope
 from app.application.mediaserverfavorite import MediaServerFavoriteRecord
 from app.application.scheduling import update_local_library_job
@@ -53,7 +53,7 @@ def manage_libraries(members: dict[int, str], change: LibraryChange | None = Non
     管理端变更按版本提交，成功后异步校准对应索引，不移除媒体或用户数据。
     """
     try:
-        result = files.library_settings(members, change)
+        result = files.library_settings(members, change, defer_refresh=managed_local_scan())
     except files.StaleLibrarySettings as exc:
         raise HTTPException(409, "配置已更改，请重新加载后再保存") from exc
     except ValueError as exc:
@@ -68,7 +68,7 @@ def manage_libraries(members: dict[int, str], change: LibraryChange | None = Non
     elif result.active:
         if change:
             target = (change.id or None) if change.action == "refresh" else None
-            result.scan = request_local_scan(target)
+            result.scan = request_local_scan(target, coalesce=change.action == "refresh")
         else:
             result.scan = local_scan_status()
     return result
@@ -238,6 +238,8 @@ class LocalStream:
         library = self.view
         path, source = library.select(item_id, version)
         folder = library.source_folder(source.id)
+        if source.container == "hls":
+            return self.convert(request, item_id, path, source)
         if folder.storage != "local":
             if path.suffix.lower() == ".strm":
                 try:
@@ -253,8 +255,6 @@ class LocalStream:
                 except (OSError, ValueError) as exc:
                     raise HTTPException(404, "STRM 文件不可读取") from exc
             return _storage_resource(request, folder, path)
-        if source.container == "hls":
-            return self.convert(request, item_id, path, source)
         if path.suffix.lower() == ".strm":
             kind, target = _stream_source(path, set())
             if kind == "remote":
@@ -361,11 +361,16 @@ class LocalStream:
             url += "&quality=" + str(quality)
         elif quality is not None:
             raise HTTPException(404, "当前版本不支持自适应码率")
+        folder = self.view.source_folder(source.id)
         burn = self.view.burns.get(source.id)
-        if burn and not files.contained(self.view.source_folder(source.id).root, burn.path):
+        if burn and not files.contained(folder.root, burn.path):
             raise HTTPException(404, "字幕不可用")
         try:
-            points = files.boundaries(path, path.stat().st_mtime_ns, duration, mode in ("aac", "remux"))
+            remote = folder.remote
+            if remote and (remote.kind != "smb" or mode not in ("480", "720") or burn):
+                raise HTTPException(404, "媒体版本不可用")
+            stamp = 0 if remote else path.stat().st_mtime_ns
+            points = files.boundaries(path, stamp, duration, mode in ("aac", "remux"))
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             raise HTTPException(503, "无法生成分片索引，请改用原画或兼容 720p") from exc
         if segment is None:
@@ -375,10 +380,11 @@ class LocalStream:
         if request.method == "HEAD":
             return StreamingResponse(iter([]), media_type="video/mp2t")
         index = int(segment[:-3])
-        original = files.source(path, source.id.split("_", 1)[0])
+        # select 已对所选版本做过探测，共享路径不能交给本机文件接口。
+        original = self.view.require(item_id).media_sources[0]
         return _render(path, points[index], "720" if burn else mode,
                        any(track.video_range in {"PQ", "HLG"} for track in original.streams),
-                       points[index + 1] - points[index], burn)
+                       points[index + 1] - points[index], burn, remote)
 
 
 def _playlist_response(request: Request, body: bytes) -> StreamingResponse:
@@ -395,7 +401,8 @@ def _playlist_response(request: Request, body: bytes) -> StreamingResponse:
 
 
 def _render(path: Path, position: float, mode: str, hdr: bool = False,
-            length: float = files.SEGMENT_SECONDS, burn: files.BurnTrack | None = None) -> StreamingResponse:
+            length: float = files.SEGMENT_SECONDS, burn: files.BurnTrack | None = None,
+            remote: StorageDirectory | None = None) -> StreamingResponse:
     """
     不向客户端回显命令行、源文件或进程错误内容。
 
@@ -405,10 +412,14 @@ def _render(path: Path, position: float, mode: str, hdr: bool = False,
     :param length: 分片的准确时长
     :param burn: 可选的烧录字幕轨
     :param hdr: 是否映射动态范围
+    :param remote: 已授权的共享目录
     :return: 转换输出
     """
     try:
-        data = files.render(path, position, mode, hdr, length, burn)
+        if remote:
+            data = files.render(path, position, mode, hdr, length, burn, remote=remote)
+        else:
+            data = files.render(path, position, mode, hdr, length, burn)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise HTTPException(503, "当前无法生成兼容媒体") from exc
     if not data:
@@ -520,7 +531,7 @@ class LocalMediaAccess:
         从同一份可见投影直接取页，不受远端最多返回条数的限制。
         """
         size = max(1, min(count or 20, 50))
-        with self.browse() as (chain, _):
+        with self.browse(paged=True) as (chain, _):
             return chain.latest(server=self.name, count=size, offset=(max(page or 1, 1) - 1) * size) or []
 
     def set_played(self, item_id: str, played: bool) -> None:
