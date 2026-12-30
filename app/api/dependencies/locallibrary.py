@@ -78,11 +78,12 @@ SERVER = media.LOCAL_MEDIA_SERVER
 _TYPE = "local"
 
 
-def account_library(user: TokenPayload, item_id: str | None = None, *, history: bool = True, paged: bool = False) -> Any:
+def account_library(user: TokenPayload, item_id: str | None = None, *, history: bool = True,
+                    paged: bool = False, candidates: bool = False) -> Any:
     """
     获取成员视图。宿主不可用时拒绝请求，不能回退到同名外部服务器。
     """
-    view = MediaServerChain().user_library(user, item_id, history=history, paged=paged)
+    view = MediaServerChain().user_library(user, item_id, history=history, paged=paged, candidates=candidates)
     if view is None:
         raise HTTPException(503, "本地媒体库未就绪")
     return view
@@ -97,9 +98,9 @@ def member_token(principal: ApiPrincipal) -> TokenPayload:
 
 async def member_candidates(user: TokenPayload, ids: set[str], titles: set[str]) -> list[LibraryCandidate]:
     """
-    一批卡片只加载一次成员视图，逐版本分级后再计算季集。后台缓存不得作为成员授权依据。
+    按当前成员授权匹配一批影视卡片，不读取观看记录。
     """
-    if not getattr(user, "sub", None):
+    if not getattr(user, "sub", None) or not (ids or titles):
         return []
 
     def read() -> list[LibraryCandidate]:
@@ -108,15 +109,8 @@ async def member_candidates(user: TokenPayload, ids: set[str], titles: set[str])
         """
         if not available(user):
             return []
-        view = account_library(user, history=False)
-        seasons: dict[str, set[str]] = {}
-        for row in view.items.values():
-            if row.item_type == "Season" and row.series_id:
-                seasons.setdefault(row.series_id, set()).add(str(row.season_number))
-        return [LibraryCandidate(str(row.media_source) if row.media_source else None, row.media_id, row.title,
-                                 str(row.year) if row.year else None, row.media_type, SERVER, row.item_id,
-                                 frozenset(seasons.get(row.item_id, ())))
-                for row in view.items.values() if not row.parent_id and (row.media_id in ids or row.title in titles)]
+        view = account_library(user, history=False, candidates=True)
+        return cast(list[LibraryCandidate], view.discover_candidates(ids, titles))
 
     return await ThreadHelper().run(read)
 
@@ -570,14 +564,22 @@ class LocalMediaAccess:
 
     def visible(self, item_id: str) -> bool:
         """
-        收藏分页前过滤不可见的本地记录，禁用时不加载目录或历史。
+        从当前目录定位收藏候选，禁用时不加载目录或历史。
         """
         if self._available is None:
             self._available = available(self.user)
         if not self._available:
             return False
-        view = self._read(history=True)
-        return view.aliases.get(item_id, item_id) in view.items
+        if self._view is None:
+            self._view = account_library(self.user, history=True, paged=True)
+        return bool(self._view.visible_ids((item_id,)))
+
+    def load_favorite_cards(self, item_ids: tuple[str, ...]) -> None:
+        """
+        只为最终分页选择的作品装载可见卡片和观看状态。
+        """
+        if self._view is not None:
+            self._view.load_visible_items(item_ids)
 
     @_media_item_response()
     def favorite_card(self, record: MediaServerFavoriteRecord) -> media.MediaServerPlayItem:

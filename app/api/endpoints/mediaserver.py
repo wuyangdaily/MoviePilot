@@ -2083,6 +2083,13 @@ def _favorite_cards(
                 break
             cursor += 1
         records = visible[offset:offset + count]
+    selected: dict[str, list[str]] = {}
+    for record in records:
+        selected.setdefault(record.server, []).append(record.item_id)
+    for name, keys in selected.items():
+        reader = source(name)
+        if isinstance(reader, LocalMediaAccess):
+            reader.load_favorite_cards(tuple(keys))
     return [source(record.server).favorite_card(record) for record in records]
 
 
@@ -2368,7 +2375,7 @@ def browse_library_index(
     :return: 媒体库名称索引
     """
     try:
-        with _media_access(query.server, userinfo).browse() as (reader, user_options):
+        with _media_access(query.server, userinfo).browse(paged=True) as (reader, user_options):
             index = reader.browse_index(
                 query, account=userinfo.sub or userinfo.username or "",
                 **user_options,
