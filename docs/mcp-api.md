@@ -224,10 +224,13 @@ RSS 检查也会在订阅资源日志和活动中说明关联专辑或待确认�
 
 ### iOS 媒体流与电视剧选集
 
+本地媒体库作品图片沿用服务端返回的 `GET /api/v1/mediaserver/chapter-image` 地址。只在 `index=-1`（海报）、`-2`（背景）或 `-3`（剧照）时可附加 `poster_width=512`、`768` 或 `1280`。实际尺寸以返回图片为准。省略该参数、传入其他宽度或请求 Range 时沿用原图响应。缩略图不提供独立公开地址，每次按原资源权限校验。
+
 管理员通过 `GET /api/v1/mediaserver/local-libraries` 读取目录、成员、版本以及可选存储实例的名称和类型映射（`storages`、`storage_types`），使用同路径 POST 提交 revision 和 save、remove 或 refresh 操作。已有库使用原 id，新增时不传 id。save 传入 storage 实例编号和该存储内的绝对路径 root，省略 storage 时编辑保留原实例，新增默认使用 local。保存时可用 `cover_data` 提交纯 Base64 图片，省略或 null 保留原图，空字符串移除。配置返回 `cover_url`，媒体库列表优先使用 `image`，未设置时沿用 `image_list`。封面地址需要同源资源授权。刷新时携带 id 只扫描指定库及其合并组，省略或传空值则刷新全部。响应的 `scan` 包含当前进程最近任务的状态、进度、更新时间及变更和移除数量。收到排队回执后使用 GET 查询结果。接口不开放给渠道令牌。详见[本地媒体库](local-media-library.md)。
 
-`library.latest`（`GET /api/v1/mediaserver/latest`）为当前查询账号返回最新入库条目，新增可空
-`item_type`、`played`、`unplayed_count`。Emby/Jellyfin/Plex 的 Series/Season 未看集数只统计已有未看集，
+`library.latest`（`GET /api/v1/mediaserver/latest`）为当前查询账号返回最新入库条目。
+本地媒体库通过 `year` 返回年份，缺失时从首映或首播日期提取。可选的 `overview` 返回本地 NFO 中的剧情简介，整剧使用整剧简介。`subtitle` 保留原副标题。
+条目的 `item_type`、`played`、`unplayed_count` 可为空。Emby/Jellyfin/Plex 的 Series/Season 未看集数只统计已有未看集，
 不统计缺集；电影没有集数角标。旧服务、字段缺失或不支持观看状态时保留 `null`，不可补零或据入库标记判定已看完。
 绑定凭据优先且失效不回退管理员，详情见 [媒体查询内容契约](media-server-query.md)。
 
@@ -290,7 +293,12 @@ Range 时，也在发送响应前尝试本地回退；鉴权、服务器错误�
 容器部署时这些文件需要映射对应目录。文件票据不会匹配或改用媒体服务器中的同名条目。
 STRM 接受一行本地文件路径或 HTTP(S) 地址，不支持播放列表、嵌套 STRM、需要额外请求头的地址或 DRM。
 HTTP(S) 重定向逐跳校验；私有网络目标必须属于已配置的媒体服务器或存储主机。
-若上游不支持 Range 且无法本地回退，接口以 `501` 拒绝无法可靠跳转的请求；外部媒体服务器的原画代理不做转码。
+若上游不支持 Range 且无法本地回退，接口以 `501` 拒绝无法可靠跳转的请求。原画代理保留原始字节。
+
+Web 播放器请求外部服务器视频的 `stream-info` 时可带 `web_playback=1`。版本有有效时长（最长 12 小时）且 MP 的 FFmpeg 支持相应编码和滤镜时，清单附带 `compatible_url`。这是与原画共用服务器、版本和会话的 MP 同源自适应 HLS 地址，使用资源 Cookie 读取。进度上报沿用清单的原始 `media_source_id`，兼容播放时 `play_method` 为 `Transcode`。不传该参数的客户端、独立文件票据和音乐播放沿用原有清单。
+
+播放器按需请求 480p 或 720p 分片，MP 使用已验证的媒体服务器字节范围流或可读的本机视频，输出 H.264 和 AAC。上游必须支持有效的单段 Range 取流。每次取流均重新核对成员、条目、来源、版本和会话，清单地址不可跨会话复用。内建媒体库仍只提供已开启按需转码的分库版本。
+
 媒体服务器鉴权参数只保留在后端代理请求中，不进入 App 清单或网页桥。外挂字幕与 LRC 歌词仍只在
 MoviePilot 可读取同目录文件时返回，缺少本地挂载不影响媒体服务器原始流播放。
 `stream-info` 同时返回 `chapters: [{start_ms, title, image_url}]`：时间以毫秒计，严格递增，点击可直接跳转；无章节时为 `[]`。Emby/Jellyfin 系与 Plex 沿用条目详情请求获取章节，不额外探测视频文件。章节按当前 `media_source_id` 选择；非默认剪辑版本缺少独立章节时不复用默认版本时间。当前 `image_url` 为 `null`，不返回含服务器凭据的上游图片地址。
@@ -955,6 +963,8 @@ FUSE 重挂载仅设备号变化时，同路径文件的 inode、大小、类型
 - 每个请求都需要认证，包括初始化、发现工具和终止会话。
 - 写操作的用户授权由调用方负责取得；不要假设 MCP 会弹出 MoviePilot 内置 Agent 的确认界面。使用全局 `API_TOKEN` 时，隐藏工具只收敛暴露面，不构成权限隔离。
 
+浏览器的 `GET /api/v1/subscribe/page` 默认返回完整分页。可选 `blocks=v1` 获取每 24 条记录一组的有序 `block_versions`。同一账号、相同分页和筛选排序条件下刷新时，可传 `blocks=v1.<版本1>.<版本2>`。版本在权限过滤和运行状态补齐后生成。`items` 依次返回有变化的整组，未变化的组沿用对应位置原数据，按最新版本数量及 `total` 丢弃尾部多余记录。缺少本地数据时重新请求完整分页。旧服务没有 `block_versions` 时按完整响应处理。
+
 REST 兼容集成接口 `GET /api/v1/subscribe/list` 使用 `X-API-KEY: <API_TOKEN>`，
 也接受 `?token=<API_TOKEN>`；缺失、错误凭据或绑定的管理员身份失效时返回 HTTP `401`。
 认证成功后可读取全部用户的订阅及总量。Agent 的 `subscription.list` 使用当前用户身份访问
@@ -1399,5 +1409,7 @@ REST 调用示例：
 ### 自有目录媒体库
 
 可选的 [本地媒体库](local-media-library.md) 复用现有 REST 媒体库浏览、详情、选版、播放、字幕、预览及进度接口。仅在当前账号获授权时，`/api/v1/mediaserver/clients` 列出 `type=local`、`name=MoviePilot Local`。沿用返回的条目和版本标识，清单内所有资源和分片均须独立携带同源授权。媒体源标识对客户端不透明，不从文件名拼接。SMB 分库可通过 `convert` 启用按需转换。可用时原画的 `compatible_source_id` 指向同一文件在 `media_sources` 中的自适应版本。无需第三方服务器账号。此入口不提供媒体文件写入或删除，也不增加 MCP 工具。
+
+本地视频的 `stream-info` 可返回 `completion_position_ms`，表示当前版本的片尾起点，无有效片尾章节时取总时长的 90%。首次到达此位置时可立即向 `POST /api/v1/mediaserver/progress` 上报实际进度，继续播放彩蛋时保持原会话。服务端根据已接受的进度标记已看、清除断点，客户端可重新查询季、整剧的 `unplayed_count` 与 `/mediaserver/playing`。音频和时长未知的版本省略此字段。
 
 发现页可使用 `POST /api/v1/media/status` 返回的 `server` 和 `item_id` 打开已授权条目。查询季集或播放地址时一并传递服务器名称。播放响应保留 `server_type`，本地库为 `local`。已登录用户通过 `GET /api/v1/mediaserver/wallpapers` 读取可见壁纸，匿名壁纸接口不返回本地库资源。
